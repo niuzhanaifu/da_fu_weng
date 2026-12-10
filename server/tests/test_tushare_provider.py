@@ -105,6 +105,31 @@ class TushareProviderTest(unittest.TestCase):
         self.assertEqual([quote.adj_factor for quote in quotes], [1.0, 2.0])
         self.assertEqual([quote.qfq_base for quote in quotes], [2.0, 2.0])
 
+    def test_call_tushare_retries_after_rate_limit(self):
+        from stock_server.tushare_provider import TushareError, call_tushare
+
+        responses = [TushareError("adj_factor failed: 抱歉，您访问接口(adj_factor)频率超限(200次/分钟)"), [{"a": 1}]]
+
+        def fake_once(*args):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with (
+            patch("stock_server.tushare_provider.call_tushare_once", side_effect=fake_once),
+            patch("stock_server.tushare_provider.time.sleep") as sleep,
+        ):
+            self.assertEqual(call_tushare("t", "adj_factor", {}, "a"), [{"a": 1}])
+        sleep.assert_called_once()
+
+    def test_call_tushare_does_not_retry_other_errors(self):
+        from stock_server.tushare_provider import TushareError, call_tushare
+
+        with patch("stock_server.tushare_provider.call_tushare_once", side_effect=TushareError("bad token")):
+            with self.assertRaises(TushareError):
+                call_tushare("t", "daily", {}, "a")
+
 
 if __name__ == "__main__":
     unittest.main()

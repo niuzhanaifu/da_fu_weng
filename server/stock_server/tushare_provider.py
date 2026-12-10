@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterator
 from urllib import request
@@ -365,7 +366,24 @@ def fetch_minutes_for_limit_up(token: str, ts_code: str, ts_date: str) -> list[M
     return sorted(trades, key=lambda item: item.minute)
 
 
+RATE_LIMIT_MARKERS = ("频率超限", "每分钟最多访问")
+RATE_LIMIT_RETRIES = 5
+RATE_LIMIT_WAIT_SECONDS = 61.0
+
+
 def call_tushare(token: str, api_name: str, params: dict[str, Any], fields: str) -> list[dict[str, Any]]:
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        try:
+            return call_tushare_once(token, api_name, params, fields)
+        except TushareError as exc:
+            if attempt >= RATE_LIMIT_RETRIES or not any(marker in str(exc) for marker in RATE_LIMIT_MARKERS):
+                raise
+            logger.warning("tushare rate limited api=%s, retry in %ss", api_name, RATE_LIMIT_WAIT_SECONDS)
+            time.sleep(RATE_LIMIT_WAIT_SECONDS)
+    raise TushareError(f"{api_name} failed after retries")
+
+
+def call_tushare_once(token: str, api_name: str, params: dict[str, Any], fields: str) -> list[dict[str, Any]]:
     payload = json.dumps(
         {
             "api_name": api_name,
