@@ -518,7 +518,7 @@ def get_b1_plan(conn: sqlite3.Connection, trade_date: str | None = None, refresh
     if selected is None:
         raise ValueError("没有行情数据")
     if selected < live_start:
-        raise ValueError(f"B1 模拟账户从 {live_start} 开始，{selected} 之前没有操作")
+        raise ValueError(f"B1 模拟账户从 {live_start} 收盘后开始；最新行情是 {selected}，同步 {live_start} 的行情后（当晚约 21:00）生成第一份操作")
     if not refresh:
         cached = repository.load_b1_plan(conn, selected, live_start)
         if cached is not None:
