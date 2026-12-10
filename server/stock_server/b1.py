@@ -144,7 +144,8 @@ def load_series(conn: sqlite3.Connection, start_date: str, end_date: str, board:
         for code, trade_date, name, row_board, open_, high, low, close in rows
         if not board or row_board == board
     )
-    return build_series(bars, adjust_gaps=True)
+    # 线上库已按复权因子统一前复权，不再需要按缺口推断除权。
+    return build_series(bars, adjust_gaps=False)
 
 
 def build_series(bars: Iterable[tuple], adjust_gaps: bool) -> dict[str, Series]:
