@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Sequence
 
-from . import repository
+from . import b1, repository
 from .backtest import RANK_MODE_RECENT_5DAY_CHANGE, RANK_MODE_STOP_LOSS_LOSS, rank_daily_picks, run_backtest
 from .schemas import (
     BacktestExperimentItemOut,
@@ -67,6 +67,15 @@ class BacktestProfile:
     lookback_days: int = 0
     min_history_days: int = 0
     max_positions_per_day: int | None = None
+
+
+B1_DESCRIPTION = (
+    "收盘站上向上的大哥黄线、趋势白线在黄线上方、KDJ 的 J 值低于 13；近 30 日有涨幅 30% 以上的放量拉升、"
+    "随后缩量回调（拉升段均量 ≥ 回调段 1.8 倍）的 N 型结构；上证指数在 25 日均线上方才选股。"
+    "T+1 开盘买入，最多同时持有 4 只，优先买量比大的；收盘涨 7% 卖 1/3、涨 20% 再卖 1/3，"
+    "买入日在白线上则跌破白线清仓、否则跌破黄线清仓，持有满 7 个交易日清仓；按收盘价卖出，计手续费和滑点。"
+    "APP 的持有天数、止盈率、每日买入数参数对本战法不生效。"
+)
 
 
 @dataclass(frozen=True)
@@ -161,6 +170,17 @@ BACKTEST_PROFILES: dict[str, BacktestProfile] = {
         lookback_days=ULTRA_SHORT_LOOKBACK_DAYS,
         min_history_days=ULTRA_SHORT_MIN_HISTORY_DAYS,
     ),
+    "b1": BacktestProfile(
+        id="b1",
+        name="B1战法",
+        description=B1_DESCRIPTION,
+        first_limit_only=False,
+        exclude_st=True,
+        engine_strategy_id="b1",
+        selector="b1",
+        lookback_days=b1.WARMUP_CALENDAR_DAYS,
+        min_history_days=b1.DEFAULT_PARAMS.min_history_bars,
+    ),
 }
 
 SELECTION_PROFILES: dict[str, SelectionProfile] = {
@@ -173,6 +193,11 @@ SELECTION_PROFILES: dict[str, SelectionProfile] = {
         id="limit_up_first",
         name="首板涨停",
         description="选择选股当日涨停的非连板股票，排除一字板和 ST，并标注涨停类型与分时均线止损。",
+    ),
+    "b1": SelectionProfile(
+        id="b1",
+        name="B1战法",
+        description="当日收盘后选出符合 B1 条件的股票，次日开盘买入；止损线为买入后守的白线或黄线，目标价为 +7% 第一档止盈。",
     ),
 }
 
@@ -232,6 +257,8 @@ def run_selection_group(
     indicators = list(indicator_ids or DEFAULT_INDICATORS)
     if strategy_id == "old_cat_buy":
         picks = run_old_cat_selection(conn, selected_date, indicators)
+    elif strategy_id == "b1":
+        picks = run_b1_selection(conn, selected_date)
     else:
         picks = run_first_limit_selection(conn, selected_date, indicators)
     return DailyGroupOut(
@@ -262,6 +289,46 @@ def run_old_cat_selection(
     return rank_daily_picks(picks)
 
 
+def run_b1_selection(conn: sqlite3.Connection, selected_date: str) -> list[StockPickOut]:
+    params = b1.DEFAULT_PARAMS
+    picks: list[StockPickOut] = []
+    for signal in b1.latest_signals(conn, selected_date, params):
+        exit_line = signal.white if signal.close >= signal.white else signal.yellow
+        snapshot = PickSnapshot(
+            trade_date=signal.trade_date,
+            code=signal.code,
+            name=signal.name,
+            board=MarketBoard(signal.board),
+            concept=f"J={signal.j:.1f} 拉升{signal.rise_pct:.0f}% 回调{signal.pullback_pct:.0f}% 量比(拉/回){signal.vol_ratio:.1f}",
+            close=signal.close,
+            change_percent=0.0,
+            volume_ratio=signal.vol_ratio,
+            turnover_rate=0.0,
+            total_mv_wan=0.0,
+            sealed_amount_wan=0.0,
+            stop_loss_price=round(exit_line, 2),
+            limit_shape="b1",
+            limit_shape_label="B1战法",
+            next_open=None,
+            future_closes=[],
+            target_price=round(signal.close * (1.0 + params.tp1_pct / 100.0), 2),
+        )
+        pick = snapshot_to_pick(conn, snapshot, holding_days=params.max_hold_days)
+        quote_row = conn.execute(
+            "SELECT close, turnover_rate, total_mv_wan FROM daily_quotes WHERE code = ? AND trade_date = ?",
+            (signal.code, signal.trade_date),
+        ).fetchone()
+        previous_close = repository.previous_quote_for_code(conn, signal.code, signal.trade_date)
+        if quote_row is not None:
+            pick.close = float(quote_row["close"])
+            pick.turnover_rate = float(quote_row["turnover_rate"] or 0.0)
+            pick.total_mv_wan = float(quote_row["total_mv_wan"] or 0.0)
+            if previous_close is not None and previous_close["close"]:
+                pick.change_percent = (pick.close / float(previous_close["close"]) - 1.0) * 100.0
+        picks.append(pick)
+    return picks
+
+
 def run_first_limit_selection(
     conn: sqlite3.Connection,
     selected_date: str,
@@ -287,6 +354,8 @@ def run_saved_backtest(conn: sqlite3.Connection, request: BacktestRequest) -> Ba
     if profile is None:
         raise ValueError(f"Unsupported backtest strategy: {request.strategy_id}")
     ensure_quotes_for_backtest(conn, request.start_date, request.end_date, profile.lookback_days, profile.min_history_days)
+    if profile.selector == "b1":
+        return run_b1_backtest(conn, request)
     picks = build_backtest_picks(
         conn,
         request.start_date,
@@ -308,6 +377,21 @@ def run_saved_backtest(conn: sqlite3.Connection, request: BacktestRequest) -> Ba
         rank_mode=profile.rank_mode,
         max_position_allocation_fraction=profile.max_position_allocation_fraction,
     )
+
+
+def run_b1_backtest(conn: sqlite3.Connection, request: BacktestRequest) -> BacktestResultOut:
+    end_date = request.end_date or repository.latest_quote_date(conn)
+    if not end_date:
+        raise ValueError("No daily quotes available.")
+    start_date = request.start_date or date_days_before(end_date, 365)
+    # B1 的持仓上限、止盈止损由战法本身决定，APP 的持有天数 / 止盈率 / 每日买入数不参与。
+    params = replace(
+        b1.DEFAULT_PARAMS,
+        initial_capital=request.initial_capital,
+        market_ma_filter=b1.DEFAULT_PARAMS.market_ma_filter or not request.allow_below_market_ma25,
+    )
+    result = b1.run_b1(conn, start_date, end_date, params, board=request.board.value if request.board else None)
+    return b1.to_backtest_result(result)
 
 
 def run_backtest_experiment(conn: sqlite3.Connection, request: BacktestRequest) -> BacktestExperimentOut:
@@ -415,6 +499,9 @@ def sync_tushare_quotes(
             progress(f"wrote daily_quotes {index}/{total} {trade_date} rows={len(quotes)} total={count}")
     if count <= 0:
         raise ValueError(f"No Tushare quotes found from {start_date} to {end_date}.")
+    rebased = repository.rebase_qfq_prices(conn)
+    if progress is not None:
+        progress(f"rebased qfq prices rows={rebased}")
     try:
         repository.upsert_market_index_quotes(conn, fetch_market_index_quotes_range(start_date, end_date))
     except TushareError:

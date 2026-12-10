@@ -1,0 +1,198 @@
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+from stock_server import b1
+
+
+def trading_dates(start: str, count: int) -> list[str]:
+    day = datetime.strptime(start, "%Y-%m-%d")
+    result = []
+    while len(result) < count:
+        if day.weekday() < 5:
+            result.append(day.strftime("%Y-%m-%d"))
+        day += timedelta(days=1)
+    return result
+
+
+def setup_closes() -> tuple[list[float], list[float]]:
+    """140 根缓慢上涨 -> 6 天放量拉升 -> 5 天缩量回调（J 跌到 13 以下）。"""
+    closes = [10.0 + index * 0.03 for index in range(140)]
+    volumes = [100000.0] * 140
+    price = closes[-1]
+    for _ in range(6):
+        price *= 1.04
+        closes.append(price)
+        volumes.append(300000.0)
+    for _ in range(5):
+        price *= 0.965
+        closes.append(price)
+        volumes.append(90000.0)
+    return closes, volumes
+
+
+def bars_from_closes(code: str, dates: list[str], closes: list[float], volumes: list[float], opens: list[float] | None = None):
+    rows = []
+    for index, close in enumerate(closes):
+        open_ = opens[index] if opens else (closes[index - 1] if index else close)
+        high = max(open_, close) * 1.005
+        low = min(open_, close) * 0.995
+        rows.append((code, dates[index], "测试股份", "main", open_, high, low, close, volumes[index]))
+    return rows
+
+
+def lenient_params(**overrides) -> b1.B1Params:
+    """合成数据的拉升幅度 / 成交额小于正式参数的门槛，测试规则本身时放宽这几项。"""
+    params = replace(b1.DEFAULT_PARAMS, min_avg_amount_yi=0.0, n_min_rise_pct=15.0, n_rally_vol_ratio=1.3, slippage_pct=0.0)
+    return replace(params, **overrides)
+
+
+class B1SignalTest(unittest.TestCase):
+    def test_signal_on_shrinking_pullback_after_volume_rally(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes))
+        series = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)["600001"]
+        index = len(closes) - 1
+        self.assertLess(series.j[index], 13.0)
+        self.assertGreater(series.close[index], series.yellow[index])
+        self.assertGreater(series.white[index], series.yellow[index])
+        signal = b1.b1_signal_at(series, index, lenient_params())
+        self.assertIsNotNone(signal)
+        self.assertGreater(signal.vol_ratio, 1.5)
+        self.assertGreater(signal.rise_pct, 20.0)
+
+    def test_no_signal_when_pullback_volume_is_not_shrinking(self):
+        closes, volumes = setup_closes()
+        volumes[-5:] = [400000.0] * 5
+        dates = trading_dates("2024-01-01", len(closes))
+        series = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)["600001"]
+        self.assertIsNone(b1.b1_signal_at(series, len(closes) - 1, lenient_params()))
+
+    def test_no_signal_for_st_stock(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes))
+        rows = [row[:2] + ("*ST测试",) + row[3:] for row in bars_from_closes("600001", dates, closes, volumes)]
+        # 只有信号当天是 ST 名称也要排除
+        rows = [row if index == len(rows) - 1 else row[:2] + ("测试股份",) + row[3:] for index, row in enumerate(rows)]
+        series = b1.build_series(rows, adjust_gaps=False)["600001"]
+        self.assertIsNone(b1.b1_signal_at(series, len(closes) - 1, lenient_params()))
+
+    def test_default_params_require_thirty_percent_rally(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes))
+        series = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)["600001"]
+        self.assertIsNone(b1.b1_signal_at(series, len(closes) - 1, replace(b1.DEFAULT_PARAMS, min_avg_amount_yi=0.0)))
+
+    def test_market_filter_drops_signals_when_index_below_ma(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes))
+        series_by_code = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)
+        params = lenient_params()
+        day = dates[-1]
+        self.assertEqual(len(b1.find_signals(series_by_code, day, day, params, {day: True})[day]), 1)
+        self.assertEqual(b1.find_signals(series_by_code, day, day, params, {day: False}), {})
+
+    def test_gap_beyond_limit_is_forward_adjusted(self):
+        closes = [20.0] * 10 + [10.0] * 10
+        volumes = [1000.0] * 20
+        dates = trading_dates("2024-01-01", 20)
+        series = b1.build_series(bars_from_closes("600001", dates, closes, volumes, opens=closes), adjust_gaps=True)["600001"]
+        self.assertAlmostEqual(series.close[0], 10.0)
+        self.assertAlmostEqual(series.volume[0], 2000.0)
+
+
+class B1PortfolioTest(unittest.TestCase):
+    def run_single(self, after_closes: list[float], params: b1.B1Params | None = None, buy_open: float | None = None):
+        closes, volumes = setup_closes()
+        signal_index = len(closes) - 1
+        opens = [closes[index - 1] if index else closes[0] for index in range(len(closes))]
+        last = closes[-1]
+        for close in after_closes:
+            opens.append(last)
+            closes.append(close)
+            volumes.append(100000.0)
+            last = close
+        if buy_open is not None:
+            opens[signal_index + 1] = buy_open
+        dates = trading_dates("2024-01-01", len(closes))
+        series_by_code = b1.build_series(bars_from_closes("600001", dates, closes, volumes, opens), adjust_gaps=False)
+        params = params or lenient_params()
+        signal = b1.b1_signal_at(series_by_code["600001"], signal_index, params)
+        self.assertIsNotNone(signal)
+        result = b1.run_portfolio(series_by_code, {dates[signal_index]: [signal]}, dates[signal_index], dates[-1], params)
+        return result, dates, signal_index
+
+    def test_buy_next_open_and_cannot_sell_on_buy_day(self):
+        closes, _ = setup_closes()
+        base = closes[-1]
+        result, dates, signal_index = self.run_single([base * 0.5, base * 0.5, base * 0.5])
+        position = result.positions[0]
+        self.assertEqual(position.buy_date, dates[signal_index + 1])
+        self.assertAlmostEqual(position.buy_price, base)
+        # 买入当天暴跌也不能卖，次日收盘才卖出
+        self.assertEqual(position.fills[0].trade_date, dates[signal_index + 2])
+        self.assertEqual(position.shares, 0)
+
+    def test_take_profit_one_third_then_white_line_exit(self):
+        closes, _ = setup_closes()
+        base = closes[-1]
+        result, dates, signal_index = self.run_single([base * 1.01, base * 1.08, base * 1.21, base * 0.9])
+        position = result.positions[0]
+        reasons = [fill.reason for fill in position.fills]
+        self.assertEqual(reasons[0], "收盘涨7%止盈")
+        self.assertEqual(reasons[1], "收盘涨20%止盈")
+        self.assertIn("跌破", reasons[2])
+        third = round(position.shares_initial / 3 / 100) * 100
+        self.assertEqual(position.fills[0].shares, third)
+        self.assertEqual(position.fills[1].shares, third)
+        self.assertEqual(position.shares, 0)
+
+    def test_next_open_exit_fill_with_slippage(self):
+        closes, _ = setup_closes()
+        base = closes[-1]
+        params = lenient_params(exit_fill="next_open", slippage_pct=0.1)
+        result, dates, signal_index = self.run_single([base * 0.95, base * 0.5, base * 0.6], params)
+        position = result.positions[0]
+        self.assertAlmostEqual(position.buy_price, base * 1.001)
+        # 第二天收盘跌破黄线，第三天开盘（= 第二天收盘价）减滑点卖出
+        self.assertEqual(position.fills[0].trade_date, dates[signal_index + 3])
+        self.assertAlmostEqual(position.fills[0].price, base * 0.5 * 0.999)
+        self.assertIn("次日开盘卖", position.fills[0].reason)
+
+    def test_max_hold_days_exit(self):
+        closes, _ = setup_closes()
+        base = closes[-1]
+        path = [base * (1.0 + 0.002 * day) for day in range(12)]
+        result, dates, signal_index = self.run_single(path, lenient_params(exit_line_rule="yellow"))
+        position = result.positions[0]
+        self.assertEqual(position.fills[-1].reason, "持有满7个交易日")
+        self.assertEqual(position.fills[-1].trade_date, dates[signal_index + 1 + 7])
+
+    def test_skip_when_open_at_limit_up(self):
+        closes, _ = setup_closes()
+        base = closes[-1]
+        result, _, _ = self.run_single([base * 1.1, base * 1.1], buy_open=round(base * 1.1, 2))
+        self.assertEqual(result.positions, [])
+
+    def test_max_positions_and_fees(self):
+        closes, volumes = setup_closes()
+        signal_index = len(closes) - 1
+        base = closes[-1]
+        closes = closes + [base] * 3
+        volumes = volumes + [100000.0] * 3
+        dates = trading_dates("2024-01-01", len(closes))
+        rows = []
+        for number in range(6):
+            rows.extend(bars_from_closes(f"60000{number}", dates, closes, volumes))
+        series_by_code = b1.build_series(rows, adjust_gaps=False)
+        params = lenient_params()
+        signals = [b1.b1_signal_at(series, signal_index, params) for series in series_by_code.values()]
+        result = b1.run_portfolio(series_by_code, {dates[signal_index]: signals}, dates[signal_index], dates[-1], params)
+        self.assertEqual(len(result.positions), 4)
+        for position in result.positions:
+            self.assertLessEqual(position.buy_price * position.shares_initial, 100000.0 / 4)
+            self.assertGreater(position.cost, position.buy_price * position.shares_initial)
+
+
+if __name__ == "__main__":
+    unittest.main()

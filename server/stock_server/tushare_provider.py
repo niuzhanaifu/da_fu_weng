@@ -177,6 +177,9 @@ def daily_rows_to_quotes(
             continue
 
         multiplier = qfq_multiplier(ts_code, ts_date, adj_factors, latest_adj_factor_by_code)
+        adj_factor = adj_factors.get((ts_code, ts_date), 0.0)
+        latest = latest_adj_factor_by_code.get(ts_code)
+        qfq_base = latest[1] if adj_factor > 0 and latest and latest[1] > 0 else 0.0
         close = adjusted_price(row.get("close"), multiplier)
         daily_basic = daily_basic_by_code.get(ts_code, {})
         stock = basics.get(ts_code, {})
@@ -199,6 +202,8 @@ def daily_rows_to_quotes(
                 next_open=None,
                 future_closes=[],
                 minute_trades=daily_vwap_trade(row, multiplier),
+                adj_factor=adj_factor,
+                qfq_base=qfq_base,
             )
         )
     return quotes
@@ -282,7 +287,8 @@ def open_trade_dates(token: str, start_date: str, end_date: str) -> list[str]:
     except TushareError as exc:
         logger.warning("tushare trade_cal unavailable, fallback to calendar days: %s", exc)
         return calendar_dates(start_date, end_date)
-    return [str(row["cal_date"]) for row in rows if str(row.get("is_open")) == "1"]
+    # trade_cal 按日期倒序返回；同步必须从旧到新，否则昨收会被写成后一天的收盘价。
+    return sorted(str(row["cal_date"]) for row in rows if str(row.get("is_open")) == "1")
 
 
 def stock_basics(token: str) -> dict[str, dict[str, Any]]:

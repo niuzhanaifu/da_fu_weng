@@ -45,9 +45,10 @@ class TushareProviderTest(unittest.TestCase):
             if api_name == "stock_basic":
                 return [{"ts_code": "000001.SZ", "symbol": "000001", "name": "Ping An Bank", "market": "主板", "industry": "Bank"}]
             if api_name == "trade_cal":
+                # 真实接口按日期倒序返回。
                 return [
-                    {"cal_date": "20240509", "is_open": "1"},
                     {"cal_date": "20240510", "is_open": "1"},
+                    {"cal_date": "20240509", "is_open": "1"},
                 ]
             if api_name == "daily":
                 if params["trade_date"] == "20240509":
@@ -101,6 +102,8 @@ class TushareProviderTest(unittest.TestCase):
         self.assertAlmostEqual(quotes[1].open, 5.0)
         self.assertAlmostEqual(quotes[1].close, 5.5)
         self.assertAlmostEqual(quotes[1].previous_close, 5.0)
+        self.assertEqual([quote.adj_factor for quote in quotes], [1.0, 2.0])
+        self.assertEqual([quote.qfq_base for quote in quotes], [2.0, 2.0])
 
 
 if __name__ == "__main__":

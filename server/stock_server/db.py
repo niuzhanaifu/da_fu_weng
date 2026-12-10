@@ -125,6 +125,8 @@ def init_db() -> None:
             """
         )
         ensure_column(conn, "daily_quotes", "total_mv_wan", "REAL NOT NULL DEFAULT 0")
+        ensure_column(conn, "daily_quotes", "adj_factor", "REAL NOT NULL DEFAULT 0")
+        ensure_column(conn, "daily_quotes", "qfq_base", "REAL NOT NULL DEFAULT 0")
 
 
 def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:

@@ -43,6 +43,9 @@ class DailyQuoteIn(BaseModel):
     next_open: Optional[float] = None
     future_closes: List[float] = Field(default_factory=list)
     minute_trades: List[MinuteTrade] = Field(default_factory=list)
+    # Tushare 复权因子，以及价格换算到的前复权基准因子：价格 = 原始价 * adj_factor / qfq_base。
+    adj_factor: float = 0
+    qfq_base: float = 0
 
 
 class IndicatorOption(BaseModel):

@@ -14,9 +14,10 @@ def upsert_daily_quotes(conn: sqlite3.Connection, quotes: Iterable[DailyQuoteIn]
             """
             INSERT INTO daily_quotes (
                 trade_date, code, name, board, concept, previous_close, open, high, low, close,
-                volume_ratio, turnover_rate, total_mv_wan, sealed_amount_wan, next_open, future_closes_json, updated_at
+                volume_ratio, turnover_rate, total_mv_wan, sealed_amount_wan, next_open, future_closes_json,
+                adj_factor, qfq_base, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(trade_date, code) DO UPDATE SET
                 name=excluded.name,
                 board=excluded.board,
@@ -32,6 +33,8 @@ def upsert_daily_quotes(conn: sqlite3.Connection, quotes: Iterable[DailyQuoteIn]
                 sealed_amount_wan=excluded.sealed_amount_wan,
                 next_open=excluded.next_open,
                 future_closes_json=excluded.future_closes_json,
+                adj_factor=excluded.adj_factor,
+                qfq_base=excluded.qfq_base,
                 updated_at=CURRENT_TIMESTAMP
             """,
             (
@@ -51,6 +54,8 @@ def upsert_daily_quotes(conn: sqlite3.Connection, quotes: Iterable[DailyQuoteIn]
                 quote.sealed_amount_wan,
                 quote.next_open,
                 json.dumps(quote.future_closes, ensure_ascii=False),
+                quote.adj_factor,
+                quote.qfq_base,
             ),
         )
         conn.execute(
@@ -70,6 +75,57 @@ def upsert_daily_quotes(conn: sqlite3.Connection, quotes: Iterable[DailyQuoteIn]
         count += 1
     conn.commit()
     return count
+
+
+def rebase_qfq_prices(conn: sqlite3.Connection) -> int:
+    """把每只股票的历史价格统一换算到它最新一天的复权因子上（前复权）。
+
+    分批同步时，每批只按批内最新因子前复权；除权后旧数据会和新数据断开。
+    这里按 qfq_base 记录的基准重新换算，没有因子的旧数据（qfq_base=0）不动。
+    """
+    conn.execute("DROP TABLE IF EXISTS temp.qfq_latest")
+    conn.execute(
+        """
+        CREATE TEMP TABLE qfq_latest AS
+        SELECT d.code AS code, d.adj_factor AS factor
+        FROM daily_quotes d
+        JOIN (
+            SELECT code, MAX(trade_date) AS trade_date
+            FROM daily_quotes
+            WHERE adj_factor > 0
+            GROUP BY code
+        ) latest ON latest.code = d.code AND latest.trade_date = d.trade_date
+        """
+    )
+    stale = """
+        d.qfq_base > 0 AND ABS(d.qfq_base - l.factor) > l.factor * 1e-9
+    """
+    conn.execute(
+        f"""
+        UPDATE minute_trades
+        SET price = price * d.qfq_base / l.factor
+        FROM daily_quotes d JOIN qfq_latest l ON l.code = d.code
+        WHERE minute_trades.trade_date = d.trade_date
+            AND minute_trades.code = d.code
+            AND {stale}
+        """
+    )
+    cursor = conn.execute(
+        f"""
+        UPDATE daily_quotes AS d
+        SET previous_close = d.previous_close * d.qfq_base / l.factor,
+            open = d.open * d.qfq_base / l.factor,
+            high = d.high * d.qfq_base / l.factor,
+            low = d.low * d.qfq_base / l.factor,
+            close = d.close * d.qfq_base / l.factor,
+            qfq_base = l.factor
+        FROM qfq_latest l
+        WHERE l.code = d.code AND {stale}
+        """
+    )
+    conn.execute("DROP TABLE IF EXISTS temp.qfq_latest")
+    conn.commit()
+    return cursor.rowcount
 
 
 def upsert_market_index_quotes(conn: sqlite3.Connection, quotes: Iterable[tuple[str, str, float]]) -> int:

@@ -400,6 +400,8 @@ def create_schema(conn: sqlite3.Connection) -> None:
             sealed_amount_wan REAL NOT NULL DEFAULT 0,
             next_open REAL,
             future_closes_json TEXT NOT NULL DEFAULT '[]',
+            adj_factor REAL NOT NULL DEFAULT 0,
+            qfq_base REAL NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(trade_date, code)
