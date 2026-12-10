@@ -1748,7 +1748,7 @@ private fun BacktestControls(
             Text("初始资金：100000 元", color = Muted, fontSize = 13.sp)
             if (usesFixedB1Rules) {
                 Text(
-                    "B1 战法按固定规则回测：最多同时持有 4 只、每只约 1/4 仓位，7% / 20% 分批止盈，持满 7 个交易日清仓，上证在 25 日均线下方不买入。下面的参数对 B1 不生效。",
+                    "B1 战法按固定规则回测：最多同时持有 3 只、每只约 1/3 仓位，7% / 20% 分批止盈，持满 7 个交易日清仓，上证在 25 日均线下方不买入。下面的参数对 B1 不生效。",
                     color = ChiNextBlue,
                     fontSize = 12.sp,
                     lineHeight = 17.sp

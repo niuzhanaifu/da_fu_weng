@@ -188,9 +188,9 @@ class B1PortfolioTest(unittest.TestCase):
         params = lenient_params()
         signals = [b1.b1_signal_at(series, signal_index, params) for series in series_by_code.values()]
         result = b1.run_portfolio(series_by_code, {dates[signal_index]: signals}, dates[signal_index], dates[-1], params)
-        self.assertEqual(len(result.positions), 4)
+        self.assertEqual(len(result.positions), params.max_positions)
         for position in result.positions:
-            self.assertLessEqual(position.buy_price * position.shares_initial, 100000.0 / 4)
+            self.assertLessEqual(position.buy_price * position.shares_initial, 100000.0 / params.max_positions)
             self.assertGreater(position.cost, position.buy_price * position.shares_initial)
 
 
