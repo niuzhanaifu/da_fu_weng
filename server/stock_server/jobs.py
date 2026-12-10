@@ -3,15 +3,18 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
+from .config import settings
 from .db import connect, init_db
-from .repository import clear_selection_results, upsert_daily_quotes
+from .repository import clear_selection_results, count_quotes, upsert_daily_quotes
 from .sample_data import sample_quotes
 from .schemas import DailyQuoteIn, MarketBoard, MinuteTrade
-from .service import DEFAULT_INDICATORS, get_b1_plan, run_daily_selection, sync_tushare_quotes
-from .tushare_provider import fetch_daily_quotes
+from .service import FULL_DAILY_QUOTE_MIN_COUNT, DEFAULT_INDICATORS, get_b1_plan, run_daily_selection, sync_tushare_quotes
+from .tushare_provider import fetch_daily_quotes, open_trade_dates, to_tushare_date
 
 
 def main() -> None:
@@ -28,6 +31,11 @@ def main() -> None:
 
     b1_parser = subparsers.add_parser("b1-plan")
     b1_parser.add_argument("--date", dest="trade_date", default=None)
+
+    daily_sync_parser = subparsers.add_parser("daily-sync")
+    daily_sync_parser.add_argument("--date", dest="trade_date", default=None)
+    daily_sync_parser.add_argument("--retry-until", default="23:00", help="当天最晚重试到几点，HH:MM")
+    daily_sync_parser.add_argument("--retry-interval-minutes", type=int, default=15)
 
     tushare_parser = subparsers.add_parser("import-tushare")
     tushare_parser.add_argument("--date", dest="trade_date", required=True)
@@ -68,6 +76,15 @@ def main() -> None:
             indicators = [item for item in args.indicators.split(",") if item]
             result = run_daily_selection(conn, args.trade_date, indicators)
             print(json.dumps(result.model_dump(), ensure_ascii=False, indent=2))
+        elif args.command == "daily-sync":
+            ok = daily_sync(
+                conn,
+                args.trade_date or date.today().isoformat(),
+                args.retry_until,
+                args.retry_interval_minutes,
+            )
+            if not ok:
+                raise SystemExit(1)
         elif args.command == "b1-plan":
             plan = get_b1_plan(conn, args.trade_date, refresh=True)
             print(
@@ -89,6 +106,75 @@ def main() -> None:
             quotes = load_quotes_from_csv(Path(args.path))
             count = upsert_daily_quotes(conn, quotes)
             print(f"imported {count} quotes")
+
+
+def log(message: str) -> None:
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}", flush=True)
+
+
+def daily_sync(conn, trade_date: str, retry_until: str, retry_interval_minutes: int) -> bool:
+    """收盘后同步当天行情；当天数据不完整或接口出错时每隔一段时间重试，直到成功或到截止时间。
+
+    同步成功后依次跑原有的每日选股和 B1 计划。返回 False 表示到截止时间仍没同步成功。
+    """
+    token = settings.tushare_token.strip()
+    if token and not open_trade_dates(token, to_tushare_date(trade_date), to_tushare_date(trade_date)):
+        log(f"{trade_date} 不是交易日，跳过同步")
+        return True
+
+    hour, minute = (int(part) for part in retry_until.split(":"))
+    deadline = datetime.combine(date.fromisoformat(trade_date), datetime.min.time()).replace(hour=hour, minute=minute)
+    synced = sync_until_complete(
+        lambda: sync_tushare_quotes(conn, trade_date, trade_date),
+        lambda: count_quotes(conn, trade_date) >= FULL_DAILY_QUOTE_MIN_COUNT,
+        deadline,
+        retry_interval_minutes * 60,
+    )
+    if not synced:
+        log(f"{trade_date} 同步失败，已到截止时间 {retry_until}，不再重试")
+        return False
+
+    try:
+        run_daily_selection(conn, trade_date, DEFAULT_INDICATORS)
+        log("每日选股完成")
+    except Exception as exc:  # 选股失败不影响 B1 计划
+        log(f"每日选股失败：{exc}")
+    try:
+        plan = get_b1_plan(conn, trade_date, refresh=True)
+    except Exception as exc:  # APP 打开 B1 页时还会再现算一次
+        log(f"B1 计划生成失败：{exc}")
+        return True
+    log(
+        f"B1 计划已生成 {plan['trade_date']} 总资产={plan['account']['equity']} "
+        f"持仓={len(plan['holdings'])} 买入={sum(1 for item in plan['buys'] if item['role'] == 'buy')}"
+    )
+    return True
+
+
+def sync_until_complete(
+    sync: Callable[[], object],
+    is_complete: Callable[[], bool],
+    deadline: datetime,
+    interval_seconds: float,
+    now: Callable[[], datetime] = datetime.now,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            sync()
+            if is_complete():
+                log(f"第 {attempt} 次同步成功")
+                return True
+            log(f"第 {attempt} 次同步后当天行情仍不完整")
+        except Exception as exc:
+            log(f"第 {attempt} 次同步失败：{exc}")
+        next_try = now() + timedelta(seconds=interval_seconds)
+        if next_try > deadline:
+            return False
+        log(f"{int(interval_seconds // 60)} 分钟后重试")
+        sleep(interval_seconds)
 
 
 def repair_volume_ratio(
