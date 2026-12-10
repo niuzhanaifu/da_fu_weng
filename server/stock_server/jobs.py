@@ -10,7 +10,7 @@ from .db import connect, init_db
 from .repository import clear_selection_results, upsert_daily_quotes
 from .sample_data import sample_quotes
 from .schemas import DailyQuoteIn, MarketBoard, MinuteTrade
-from .service import DEFAULT_INDICATORS, run_daily_selection, sync_tushare_quotes
+from .service import DEFAULT_INDICATORS, get_b1_plan, run_daily_selection, sync_tushare_quotes
 from .tushare_provider import fetch_daily_quotes
 
 
@@ -25,6 +25,9 @@ def main() -> None:
     daily = subparsers.add_parser("run-daily-selection")
     daily.add_argument("--date", dest="trade_date", default=None)
     daily.add_argument("--indicators", default=",".join(DEFAULT_INDICATORS))
+
+    b1_parser = subparsers.add_parser("b1-plan")
+    b1_parser.add_argument("--date", dest="trade_date", default=None)
 
     tushare_parser = subparsers.add_parser("import-tushare")
     tushare_parser.add_argument("--date", dest="trade_date", required=True)
@@ -65,6 +68,12 @@ def main() -> None:
             indicators = [item for item in args.indicators.split(",") if item]
             result = run_daily_selection(conn, args.trade_date, indicators)
             print(json.dumps(result.model_dump(), ensure_ascii=False, indent=2))
+        elif args.command == "b1-plan":
+            plan = get_b1_plan(conn, args.trade_date, refresh=True)
+            print(
+                f"b1 plan {plan['trade_date']} equity={plan['account']['equity']} "
+                f"holdings={len(plan['holdings'])} buys={sum(1 for item in plan['buys'] if item['role'] == 'buy')}"
+            )
         elif args.command == "import-tushare":
             quotes = fetch_daily_quotes(args.trade_date)
             count = upsert_daily_quotes(conn, quotes)

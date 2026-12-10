@@ -716,14 +716,20 @@ def sell_partial(
     params: B1Params,
     immediate: bool = False,
 ) -> float:
+    shares = partial_sell_shares(position, fraction)
+    if shares <= 0:
+        return 0.0
+    return place_sell(position, trade_date, price, shares, reason, params, immediate)
+
+
+def partial_sell_shares(position: Position, fraction: float) -> int:
+    """分批止盈卖出的股数：按初始股数的比例取整手，并至少留 1 手给最后的离场条件。"""
     available = position.free_shares
     lots = int(round(position.shares_initial * fraction / LOT_SIZE))
     shares = min(max(lots, 1) * LOT_SIZE, available)
     if shares >= available and available > LOT_SIZE:
         shares = available - LOT_SIZE
-    if shares <= 0:
-        return 0.0
-    return place_sell(position, trade_date, price, shares, reason, params, immediate)
+    return max(shares, 0)
 
 
 def sell_all(position: Position, trade_date: str, price: float, reason: str, params: B1Params) -> float:
@@ -801,6 +807,249 @@ def latest_signals(
     market_flags = load_market_ma_flags(conn, trade_date, trade_date, params.market_ma_days) if params.market_ma_filter else None
     signals = find_signals(series_by_code, trade_date, trade_date, params, market_flags)
     return rank_signals(signals.get(trade_date, []), params.rank_by)
+
+
+# ---------------------------------------------------------------------------
+# 模拟账户每日操作计划
+# ---------------------------------------------------------------------------
+
+
+def exit_line_thresholds(series: Series, index: int) -> tuple[float, float]:
+    """下一交易日收盘价低于返回值时，收盘即跌破对应的线：(趋势白线, 大哥黄线)。
+
+    白线 = EMA(EMA(C,10),10)，黄线 = (MA14+MA28+MA57+MA114)/4，两者对当天收盘价都是线性的，
+    所以“收盘 < 当天的线”可以直接解出收盘价的临界值。
+    """
+    alpha = 2.0 / 11.0
+    ema10 = series.close[0]
+    for k in range(1, index + 1):
+        ema10 = series.close[k] * alpha + ema10 * (1.0 - alpha)
+    white_threshold = (alpha * ema10 + series.white[index]) / (1.0 + alpha)
+
+    if index + 2 < max(YELLOW_WINDOWS):
+        return white_threshold, NAN
+    weighted_sum = 0.0
+    weight = 0.0
+    for window in YELLOW_WINDOWS:
+        previous = sum(series.close[index - window + 2 : index + 1])
+        weighted_sum += previous / window
+        weight += 1.0 / window
+    count = len(YELLOW_WINDOWS)
+    yellow_threshold = (weighted_sum / count) / (1.0 - weight / count)
+    return white_threshold, yellow_threshold
+
+
+def last_index_on_or_before(series: Series, trade_date: str) -> int:
+    return bisect_left(series.dates, trade_date + "~") - 1
+
+
+def build_daily_plan(
+    conn: sqlite3.Connection,
+    live_start: str,
+    trade_date: str,
+    params: B1Params = DEFAULT_PARAMS,
+) -> dict:
+    """从 live_start 起按策略规则回放模拟账户，给出 trade_date 收盘后的账户状态、当天已执行的操作和下一交易日的计划。"""
+    series_by_code = load_series(conn, live_start, trade_date)
+    market_flags = load_market_ma_flags(conn, live_start, trade_date, params.market_ma_days)
+    signals = find_signals(series_by_code, live_start, trade_date, params, market_flags if params.market_ma_filter else None)
+    result = run_portfolio(series_by_code, signals, live_start, trade_date, params)
+    if not result.equity_curve:
+        raise ValueError(f"{live_start} 至 {trade_date} 没有行情数据")
+    plan_date = result.equity_curve[-1][0]
+    equity = result.final_capital
+    invested = result.invested_by_date.get(plan_date, 0.0)
+    cash = equity - invested
+    holdings = [position for position in result.positions if position.shares > 0]
+
+    # ---- 当天已执行（模拟账户） ----
+    executed: list[dict] = []
+    for position in result.positions:
+        if position.buy_date == plan_date:
+            executed.append(
+                {
+                    "action": "buy",
+                    "code": position.series.code,
+                    "name": position.series.name,
+                    "price": round(position.buy_price, 3),
+                    "shares": position.shares_initial,
+                    "amount": round(position.buy_price * position.shares_initial, 2),
+                    "reason": f"{position.signal.trade_date} 选出，开盘买入",
+                }
+            )
+        for fill in position.fills:
+            if fill.trade_date == plan_date:
+                executed.append(
+                    {
+                        "action": "sell",
+                        "code": position.series.code,
+                        "name": position.series.name,
+                        "price": round(fill.price, 3),
+                        "shares": fill.shares,
+                        "amount": round(fill.price * fill.shares, 2),
+                        "reason": fill.reason,
+                    }
+                )
+
+    # ---- 持仓：下一交易日的卖出条件 ----
+    holding_plans: list[dict] = []
+    for position in holdings:
+        series = position.series
+        index = last_index_on_or_before(series, plan_date)
+        close = series.close[index]
+        white_threshold, yellow_threshold = exit_line_thresholds(series, index)
+        line_threshold = white_threshold if position.line == "white" else yellow_threshold
+        line_label = "趋势白线" if position.line == "white" else "大哥黄线"
+        next_hold_days = index + 1 - position.buy_index
+        rules: list[str] = []
+        take_profits: list[dict] = []
+        if next_hold_days >= params.max_hold_days:
+            rules.append(f"下一交易日是持有第 {next_hold_days} 个交易日：收盘全部卖出")
+        else:
+            rules.append(f"收盘价低于 {line_threshold:.2f}（跌破{line_label}）：收盘全部卖出")
+            for level, pct, fraction, done in (
+                (1, params.tp1_pct, params.tp1_fraction, position.tp1_done),
+                (2, params.tp2_pct, params.tp2_fraction, position.tp2_done),
+            ):
+                if done:
+                    continue
+                price = position.buy_price * (1.0 + pct / 100.0)
+                shares = partial_sell_shares(position, fraction)
+                if shares <= 0:
+                    continue
+                take_profits.append({"level": level, "price": round(price, 2), "shares": shares, "pct": pct})
+                switch = position.line != "white" and not take_profits[:-1]
+                rules.append(f"收盘价不低于 {price:.2f}（涨{pct:.0f}%）：卖出 {shares} 股" + ("，之后改看趋势白线" if switch else ""))
+            rules.append("收盘跌停卖不出时顺延到下一交易日")
+            rules.append(f"以上都没触发：继续持有（已持有 {next_hold_days - 1} 个交易日，满 {params.max_hold_days} 个交易日收盘清仓）")
+        if position.buy_date == plan_date:
+            rules.insert(0, "今天刚买入，下一交易日起才能卖出")
+        holding_plans.append(
+            {
+                "code": series.code,
+                "name": series.name,
+                "board": series.board,
+                "buy_date": position.buy_date,
+                "buy_price": round(position.buy_price, 3),
+                "shares": position.shares,
+                "shares_initial": position.shares_initial,
+                "close": round(close, 3),
+                "gain_pct": round((close / position.buy_price - 1.0) * 100.0, 2),
+                "market_value": round(close * position.shares, 2),
+                "exit_line": position.line,
+                "exit_line_label": line_label,
+                "exit_price": round(line_threshold, 2) if math.isfinite(line_threshold) else None,
+                "white_threshold": round(white_threshold, 2),
+                "yellow_threshold": round(yellow_threshold, 2) if math.isfinite(yellow_threshold) else None,
+                "take_profits": take_profits,
+                "hold_days": next_hold_days - 1,
+                "sell_all_next_day": next_hold_days >= params.max_hold_days,
+                "suspended": series.dates[index] != plan_date,
+                "rules": rules,
+            }
+        )
+
+    # ---- 下一交易日开盘买入 ----
+    market_ok = market_flags.get(plan_date, True) if params.market_ma_filter else True
+    slots = params.max_positions - len(holdings)
+    held_codes = {position.series.code for position in holdings}
+    candidates = [signal for signal in rank_signals(signals.get(plan_date, []), params.rank_by) if signal.code not in held_codes]
+    buy_plans: list[dict] = []
+    remaining_cash = cash
+    planned = 0
+    for signal in candidates:
+        estimate = signal.close * (1.0 + params.slippage_pct / 100.0)
+        target = min(equity / params.max_positions, remaining_cash)
+        shares = int(target / (estimate * LOT_SIZE * (1.0 + params.commission_rate + params.transfer_fee_rate))) * LOT_SIZE
+        primary = planned < slots and shares > 0
+        if primary:
+            planned += 1
+            remaining_cash -= shares * estimate + trade_fee(shares * estimate, params, sell=False)
+        buy_plans.append(
+            {
+                "rank": len(buy_plans) + 1,
+                "code": signal.code,
+                "name": signal.name,
+                "board": signal.board,
+                "close": round(signal.close, 3),
+                "limit_up_price": limit_price(signal.close, signal.board, up=True),
+                "shares": shares if primary else 0,
+                "estimated_amount": round(shares * estimate, 2) if primary else 0.0,
+                "role": "buy" if primary else "backup",
+                "exit_line_label": "趋势白线" if signal.close >= signal.white else "大哥黄线",
+                "white": round(signal.white, 3),
+                "yellow": round(signal.yellow, 3),
+                "j": round(signal.j, 2),
+                "rise_pct": round(signal.rise_pct, 1),
+                "pullback_pct": round(signal.pullback_pct, 1),
+                "vol_ratio": round(signal.vol_ratio, 2),
+            }
+        )
+    if not market_ok:
+        buy_note = "上证收盘在 25 日均线下方，今晚不选股，下一交易日不买入"
+    elif not candidates:
+        buy_note = "今晚没有符合 B1 条件的股票，下一交易日不买入"
+    elif slots <= 0:
+        buy_note = f"已持有 {len(holdings)} 只，仓位已满，下一交易日不买入"
+    else:
+        buy_note = (
+            f"空余 {slots} 个仓位：下一交易日开盘按顺序买入标记为“买入”的股票；"
+            "开盘涨停买不进就放弃，由后面的候补顺延；股数按今天收盘价估算，以开盘价为准"
+        )
+
+    index_rows = conn.execute(
+        "SELECT trade_date, close FROM market_index_quotes WHERE code = '000001.SH' AND trade_date <= ? ORDER BY trade_date DESC LIMIT ?",
+        (plan_date, params.market_ma_days),
+    ).fetchall()
+    index_close = float(index_rows[0][1]) if index_rows else 0.0
+    index_ma = sum(float(row[1]) for row in index_rows) / len(index_rows) if len(index_rows) == params.market_ma_days else 0.0
+
+    history: list[dict] = []
+    for position in sorted(result.positions, key=lambda item: item.buy_date, reverse=True):
+        pnl = result.position_pnl(position)
+        history.append(
+            {
+                "code": position.series.code,
+                "name": position.series.name,
+                "buy_date": position.buy_date,
+                "buy_price": round(position.buy_price, 3),
+                "shares": position.shares_initial,
+                "status": "open" if position.shares > 0 else "closed",
+                "profit_amount": round(pnl, 2),
+                "return_percent": round(pnl / position.cost * 100.0, 2) if position.cost else 0.0,
+                "sells": [
+                    {"date": fill.trade_date, "price": round(fill.price, 3), "shares": fill.shares, "reason": fill.reason}
+                    for fill in position.fills
+                ],
+            }
+        )
+
+    return {
+        "trade_date": plan_date,
+        "live_start": live_start,
+        "market": {
+            "index_close": round(index_close, 2),
+            "index_ma": round(index_ma, 2),
+            "ma_days": params.market_ma_days,
+            "selecting": market_ok,
+        },
+        "account": {
+            "initial_capital": params.initial_capital,
+            "equity": round(equity, 2),
+            "cash": round(cash, 2),
+            "market_value": round(invested, 2),
+            "total_return_percent": round(result.total_return_pct, 2),
+            "max_drawdown_percent": round(result.max_drawdown_pct, 2),
+            "holding_count": len(holdings),
+            "max_positions": params.max_positions,
+        },
+        "executed": executed,
+        "holdings": holding_plans,
+        "buy_note": buy_note,
+        "buys": buy_plans[: max(slots, 0) + 3] if market_ok else [],
+        "history": history,
+        "equity_curve": [{"trade_date": date, "capital": round(capital, 2)} for date, capital in result.equity_curve],
+    }
 
 
 # ---------------------------------------------------------------------------

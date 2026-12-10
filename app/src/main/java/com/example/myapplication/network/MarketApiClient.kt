@@ -1,5 +1,14 @@
 package com.example.myapplication.network
 
+import com.example.myapplication.market.B1Account
+import com.example.myapplication.market.B1BuyPlan
+import com.example.myapplication.market.B1Executed
+import com.example.myapplication.market.B1HistoryTrade
+import com.example.myapplication.market.B1Holding
+import com.example.myapplication.market.B1Market
+import com.example.myapplication.market.B1Plan
+import com.example.myapplication.market.B1Sell
+import com.example.myapplication.market.B1TakeProfit
 import com.example.myapplication.market.BacktestResult
 import com.example.myapplication.market.BacktestExperimentItem
 import com.example.myapplication.market.BacktestExperimentResult
@@ -22,6 +31,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 object MarketApiClient {
     private const val BASE_URL = "http://14.103.183.47:8000"
@@ -123,6 +133,127 @@ object MarketApiClient {
             put("shares", shares)
         }
         postJson("/api/v1/trades/$tradeId/sell", payload).toTradePosition()
+    }
+
+    suspend fun fetchB1Plan(tradeDate: String?): B1Plan = withContext(Dispatchers.IO) {
+        val query = if (tradeDate.isNullOrBlank()) "" else "?trade_date=" + URLEncoder.encode(tradeDate, "UTF-8")
+        // 当天计划未缓存时服务端需要现算，约 10~20 秒
+        getJson("/api/v1/b1/plan$query", readTimeoutMs = 90_000).toB1Plan()
+    }
+
+    private fun JSONObject.toB1Plan(): B1Plan {
+        val market = getJSONObject("market")
+        val account = getJSONObject("account")
+        return B1Plan(
+            tradeDate = getString("trade_date"),
+            liveStart = optString("live_start"),
+            generatedAt = optString("generated_at"),
+            market = B1Market(
+                indexClose = market.optDouble("index_close", 0.0),
+                indexMa = market.optDouble("index_ma", 0.0),
+                maDays = market.optInt("ma_days", 25),
+                selecting = market.optBoolean("selecting", false)
+            ),
+            account = B1Account(
+                initialCapital = account.optDouble("initial_capital", 0.0),
+                equity = account.optDouble("equity", 0.0),
+                cash = account.optDouble("cash", 0.0),
+                marketValue = account.optDouble("market_value", 0.0),
+                totalReturnPercent = account.optDouble("total_return_percent", 0.0),
+                maxDrawdownPercent = account.optDouble("max_drawdown_percent", 0.0),
+                holdingCount = account.optInt("holding_count", 0),
+                maxPositions = account.optInt("max_positions", 4)
+            ),
+            executed = optJSONArray("executed").mapObjects { item ->
+                B1Executed(
+                    action = item.optString("action"),
+                    code = item.optString("code"),
+                    name = item.optString("name"),
+                    price = item.optDouble("price", 0.0),
+                    shares = item.optInt("shares", 0),
+                    amount = item.optDouble("amount", 0.0),
+                    reason = item.optString("reason")
+                )
+            },
+            holdings = optJSONArray("holdings").mapObjects { item ->
+                B1Holding(
+                    code = item.optString("code"),
+                    name = item.optString("name"),
+                    buyDate = item.optString("buy_date"),
+                    buyPrice = item.optDouble("buy_price", 0.0),
+                    shares = item.optInt("shares", 0),
+                    close = item.optDouble("close", 0.0),
+                    gainPercent = item.optDouble("gain_pct", 0.0),
+                    marketValue = item.optDouble("market_value", 0.0),
+                    exitLineLabel = item.optString("exit_line_label"),
+                    exitPrice = if (item.isNull("exit_price")) null else item.optDouble("exit_price"),
+                    takeProfits = item.optJSONArray("take_profits").mapObjects { tp ->
+                        B1TakeProfit(
+                            level = tp.optInt("level", 0),
+                            price = tp.optDouble("price", 0.0),
+                            shares = tp.optInt("shares", 0),
+                            percent = tp.optDouble("pct", 0.0)
+                        )
+                    },
+                    holdDays = item.optInt("hold_days", 0),
+                    sellAllNextDay = item.optBoolean("sell_all_next_day", false),
+                    suspended = item.optBoolean("suspended", false),
+                    rules = item.optJSONArray("rules").mapStrings()
+                )
+            },
+            buyNote = optString("buy_note"),
+            buys = optJSONArray("buys").mapObjects { item ->
+                B1BuyPlan(
+                    rank = item.optInt("rank", 0),
+                    code = item.optString("code"),
+                    name = item.optString("name"),
+                    board = item.optString("board").toMarketBoard(),
+                    close = item.optDouble("close", 0.0),
+                    limitUpPrice = item.optDouble("limit_up_price", 0.0),
+                    shares = item.optInt("shares", 0),
+                    estimatedAmount = item.optDouble("estimated_amount", 0.0),
+                    isBackup = item.optString("role") != "buy",
+                    exitLineLabel = item.optString("exit_line_label"),
+                    j = item.optDouble("j", 0.0),
+                    risePercent = item.optDouble("rise_pct", 0.0),
+                    pullbackPercent = item.optDouble("pullback_pct", 0.0),
+                    volRatio = item.optDouble("vol_ratio", 0.0)
+                )
+            },
+            history = optJSONArray("history").mapObjects { item ->
+                B1HistoryTrade(
+                    code = item.optString("code"),
+                    name = item.optString("name"),
+                    buyDate = item.optString("buy_date"),
+                    buyPrice = item.optDouble("buy_price", 0.0),
+                    shares = item.optInt("shares", 0),
+                    isOpen = item.optString("status") == "open",
+                    profitAmount = item.optDouble("profit_amount", 0.0),
+                    returnPercent = item.optDouble("return_percent", 0.0),
+                    sells = item.optJSONArray("sells").mapObjects { sell ->
+                        B1Sell(
+                            date = sell.optString("date"),
+                            price = sell.optDouble("price", 0.0),
+                            shares = sell.optInt("shares", 0),
+                            reason = sell.optString("reason")
+                        )
+                    }
+                )
+            },
+            equityCurve = optJSONArray("equity_curve").mapObjects { item ->
+                EquityPoint(date = item.optString("trade_date"), capital = item.optDouble("capital", 0.0))
+            }
+        )
+    }
+
+    private fun <T> JSONArray?.mapObjects(transform: (JSONObject) -> T): List<T> {
+        if (this == null) return emptyList()
+        return (0 until length()).map { index -> transform(getJSONObject(index)) }
+    }
+
+    private fun JSONArray?.mapStrings(): List<String> {
+        if (this == null) return emptyList()
+        return (0 until length()).map { index -> optString(index) }
     }
 
     private fun getJson(path: String, readTimeoutMs: Int = 15_000): JSONObject {

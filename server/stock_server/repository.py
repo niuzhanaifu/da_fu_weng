@@ -128,6 +128,32 @@ def rebase_qfq_prices(conn: sqlite3.Connection) -> int:
     return cursor.rowcount
 
 
+def save_b1_plan(conn: sqlite3.Connection, trade_date: str, live_start: str, payload: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO b1_plans (trade_date, live_start, payload_json, generated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(trade_date, live_start) DO UPDATE SET
+            payload_json=excluded.payload_json,
+            generated_at=CURRENT_TIMESTAMP
+        """,
+        (trade_date, live_start, json.dumps(payload, ensure_ascii=False)),
+    )
+    conn.commit()
+
+
+def load_b1_plan(conn: sqlite3.Connection, trade_date: str, live_start: str) -> dict | None:
+    row = conn.execute(
+        "SELECT payload_json, generated_at FROM b1_plans WHERE trade_date = ? AND live_start = ?",
+        (trade_date, live_start),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row[0])
+    payload["generated_at"] = row[1]
+    return payload
+
+
 def upsert_market_index_quotes(conn: sqlite3.Connection, quotes: Iterable[tuple[str, str, float]]) -> int:
     count = 0
     for trade_date, code, close in quotes:

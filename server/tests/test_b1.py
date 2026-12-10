@@ -196,3 +196,73 @@ class B1PortfolioTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def plan_db(rows):
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE daily_quotes (code TEXT, trade_date TEXT, name TEXT, board TEXT,
+            open REAL, high REAL, low REAL, close REAL);
+        CREATE TABLE minute_trades (code TEXT, trade_date TEXT, volume REAL);
+        CREATE TABLE market_index_quotes (code TEXT, trade_date TEXT, close REAL);
+        """
+    )
+    for code, trade_date, name, board, open_, high, low, close, volume in rows:
+        conn.execute("INSERT INTO daily_quotes VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (code, trade_date, name, board, open_, high, low, close))
+        conn.execute("INSERT INTO minute_trades VALUES (?, ?, ?)", (code, trade_date, volume))
+    for trade_date in sorted({row[1] for row in rows}):
+        conn.execute("INSERT INTO market_index_quotes VALUES ('000001.SH', ?, 3000)", (trade_date,))
+    return conn
+
+
+class B1DailyPlanTest(unittest.TestCase):
+    def test_exit_thresholds_match_next_day_lines(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes) + 1)
+        series = b1.build_series(bars_from_closes("600001", dates[:-1], closes, volumes), adjust_gaps=False)["600001"]
+        white_threshold, yellow_threshold = b1.exit_line_thresholds(series, len(closes) - 1)
+        for threshold, line in ((white_threshold, "white"), (yellow_threshold, "yellow")):
+            for factor, below in ((0.999, True), (1.001, False)):
+                next_close = threshold * factor
+                rows = bars_from_closes("600001", dates, closes + [next_close], volumes + [100000.0])
+                extended = b1.build_series(rows, adjust_gaps=False)["600001"]
+                value = getattr(extended, line)[-1]
+                self.assertEqual(next_close < value, below, (line, factor))
+
+    def test_plan_lists_buy_then_holding_rules(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes) + 1)
+        params = lenient_params()
+        signal_date = dates[len(closes) - 1]
+
+        conn = plan_db(bars_from_closes("600001", dates[:-1], closes, volumes))
+        plan = b1.build_daily_plan(conn, signal_date, signal_date, params)
+        self.assertEqual(plan["trade_date"], signal_date)
+        self.assertEqual(plan["holdings"], [])
+        self.assertEqual([item["code"] for item in plan["buys"]], ["600001"])
+        self.assertEqual(plan["buys"][0]["role"], "buy")
+        self.assertGreater(plan["buys"][0]["shares"], 0)
+        self.assertEqual(plan["buys"][0]["shares"] % 100, 0)
+
+        next_close = closes[-1] * 1.01
+        conn = plan_db(bars_from_closes("600001", dates, closes + [next_close], volumes + [100000.0]))
+        plan = b1.build_daily_plan(conn, signal_date, dates[-1], params)
+        self.assertEqual([item["action"] for item in plan["executed"]], ["buy"])
+        self.assertEqual(len(plan["holdings"]), 1)
+        holding = plan["holdings"][0]
+        self.assertIn("今天刚买入", holding["rules"][0])
+        self.assertEqual([item["level"] for item in holding["take_profits"]], [1, 2])
+        self.assertAlmostEqual(plan["account"]["equity"], plan["account"]["cash"] + plan["account"]["market_value"], places=1)
+
+    def test_plan_has_no_buys_when_market_below_ma(self):
+        closes, volumes = setup_closes()
+        dates = trading_dates("2024-01-01", len(closes))
+        conn = plan_db(bars_from_closes("600001", dates, closes, volumes))
+        conn.execute("UPDATE market_index_quotes SET close = 2000 WHERE trade_date = ?", (dates[-1],))
+        plan = b1.build_daily_plan(conn, dates[-1], dates[-1], lenient_params())
+        self.assertFalse(plan["market"]["selecting"])
+        self.assertEqual(plan["buys"], [])
+        self.assertIn("25 日均线下方", plan["buy_note"])

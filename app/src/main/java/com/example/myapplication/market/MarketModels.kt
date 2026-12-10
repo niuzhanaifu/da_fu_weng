@@ -96,6 +96,11 @@ enum class SelectionStrategy(
         id = "limit_up_first",
         title = "首板涨停",
         description = "选择当日涨停的非连板股票，标注涨停类型与分时均线止损。"
+    ),
+    B1(
+        id = "b1",
+        title = "B1战法",
+        description = "收盘在大哥黄线上、白线在黄线上且黄线向上，J<13，近 30 日放量拉升 30% 以上后缩量回调；上证在 25 日均线下方时不选股。"
     )
 }
 
@@ -206,6 +211,11 @@ enum class BacktestStrategy(
         id = "ultra_short",
         title = "超短战法",
         description = "同时满足 ZXB1 砖形图共振、长阳放量和 MACD 绿柱后翻红条件；T+1 开盘买入，买入当天不能卖出；固定按 10% 止盈、3 个交易日到期或跌破买入日开盘价止损。"
+    ),
+    B1(
+        id = "b1",
+        title = "B1战法",
+        description = "B1 选股，T+1 开盘买入；收盘涨 7% 卖 1/3、涨 20% 再卖 1/3，跌破白线/黄线或持满 7 个交易日收盘清仓；10 万最多持有 4 只。规则固定，下方止盈率、持有天数等参数不生效。"
     )
 }
 
@@ -391,3 +401,107 @@ private fun List<MinuteTrade>.vwapOrAverage(): Double {
         map { it.price }.average()
     }
 }
+
+
+data class B1Plan(
+    val tradeDate: String,
+    val liveStart: String,
+    val generatedAt: String,
+    val market: B1Market,
+    val account: B1Account,
+    val executed: List<B1Executed>,
+    val holdings: List<B1Holding>,
+    val buyNote: String,
+    val buys: List<B1BuyPlan>,
+    val history: List<B1HistoryTrade>,
+    val equityCurve: List<EquityPoint>
+)
+
+data class B1Market(
+    val indexClose: Double,
+    val indexMa: Double,
+    val maDays: Int,
+    val selecting: Boolean
+)
+
+data class B1Account(
+    val initialCapital: Double,
+    val equity: Double,
+    val cash: Double,
+    val marketValue: Double,
+    val totalReturnPercent: Double,
+    val maxDrawdownPercent: Double,
+    val holdingCount: Int,
+    val maxPositions: Int
+)
+
+data class B1Executed(
+    val action: String,
+    val code: String,
+    val name: String,
+    val price: Double,
+    val shares: Int,
+    val amount: Double,
+    val reason: String
+)
+
+data class B1TakeProfit(
+    val level: Int,
+    val price: Double,
+    val shares: Int,
+    val percent: Double
+)
+
+data class B1Holding(
+    val code: String,
+    val name: String,
+    val buyDate: String,
+    val buyPrice: Double,
+    val shares: Int,
+    val close: Double,
+    val gainPercent: Double,
+    val marketValue: Double,
+    val exitLineLabel: String,
+    val exitPrice: Double?,
+    val takeProfits: List<B1TakeProfit>,
+    val holdDays: Int,
+    val sellAllNextDay: Boolean,
+    val suspended: Boolean,
+    val rules: List<String>
+)
+
+data class B1BuyPlan(
+    val rank: Int,
+    val code: String,
+    val name: String,
+    val board: MarketBoard,
+    val close: Double,
+    val limitUpPrice: Double,
+    val shares: Int,
+    val estimatedAmount: Double,
+    val isBackup: Boolean,
+    val exitLineLabel: String,
+    val j: Double,
+    val risePercent: Double,
+    val pullbackPercent: Double,
+    val volRatio: Double
+)
+
+data class B1Sell(
+    val date: String,
+    val price: Double,
+    val shares: Int,
+    val reason: String
+)
+
+data class B1HistoryTrade(
+    val code: String,
+    val name: String,
+    val buyDate: String,
+    val buyPrice: Double,
+    val shares: Int,
+    val isOpen: Boolean,
+    val profitAmount: Double,
+    val returnPercent: Double,
+    val sells: List<B1Sell>
+)

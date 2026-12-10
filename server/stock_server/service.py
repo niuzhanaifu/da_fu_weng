@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Sequence
 
 from . import b1, repository
+from .config import settings
 from .backtest import RANK_MODE_RECENT_5DAY_CHANGE, RANK_MODE_STOP_LOSS_LOSS, rank_daily_picks, run_backtest
 from .schemas import (
     BacktestExperimentItemOut,
@@ -508,6 +509,23 @@ def sync_tushare_quotes(
         # 指数数据只用于大盘 25 日均线过滤，缺失时不影响个股行情同步。
         pass
     return count
+
+
+def get_b1_plan(conn: sqlite3.Connection, trade_date: str | None = None, refresh: bool = False) -> dict:
+    """B1 模拟账户在 trade_date（默认最新交易日）收盘后的操作计划；结果按交易日缓存。"""
+    live_start = settings.b1_live_start
+    selected = repository.latest_quote_date_on_or_before(conn, trade_date) if trade_date else repository.latest_quote_date(conn)
+    if selected is None:
+        raise ValueError("没有行情数据")
+    if selected < live_start:
+        raise ValueError(f"B1 模拟账户从 {live_start} 开始，{selected} 之前没有操作")
+    if not refresh:
+        cached = repository.load_b1_plan(conn, selected, live_start)
+        if cached is not None:
+            return cached
+    plan = b1.build_daily_plan(conn, live_start, selected)
+    repository.save_b1_plan(conn, plan["trade_date"], live_start, plan)
+    return repository.load_b1_plan(conn, plan["trade_date"], live_start) or plan
 
 
 def ensure_quotes_for_date(conn: sqlite3.Connection, trade_date: str) -> None:

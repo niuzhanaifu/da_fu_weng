@@ -31,6 +31,7 @@ from .service import (
     BACKTEST_PROFILES,
     DEFAULT_INDICATORS,
     SELECTION_PROFILES,
+    get_b1_plan,
     get_group,
     run_backtest_experiment,
     get_trade_book,
@@ -83,6 +84,16 @@ def create_app() -> FastAPI:
             }
             for profile in BACKTEST_PROFILES.values()
         ]
+
+    @app.get("/api/v1/b1/plan")
+    def b1_plan(
+        trade_date: str | None = Query(None),
+        conn=Depends(get_db),
+    ) -> dict:
+        try:
+            return get_b1_plan(conn, trade_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/v1/admin/quotes", response_model=dict[str, int])
     def import_quotes(

@@ -69,6 +69,11 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.myapplication.logging.AppLogger
+import com.example.myapplication.market.B1BuyPlan
+import com.example.myapplication.market.B1Executed
+import com.example.myapplication.market.B1HistoryTrade
+import com.example.myapplication.market.B1Holding
+import com.example.myapplication.market.B1Plan
 import com.example.myapplication.market.BacktestHistoryEntry
 import com.example.myapplication.market.BacktestExperimentItem
 import com.example.myapplication.market.BacktestExperimentResult
@@ -181,7 +186,7 @@ fun StockApp() {
         containerColor = PageBackground,
         bottomBar = {
             NavigationBar(containerColor = Panel) {
-                listOf("选股", "回测", "指标", "交易").forEachIndexed { index, label ->
+                listOf("选股", "回测", "指标", "交易", "B1").forEachIndexed { index, label ->
                     NavigationBarItem(
                         selected = selectedTab == index,
                         onClick = {
@@ -233,7 +238,8 @@ fun StockApp() {
                     },
                     onClearData = { groups = emptyList() }
                 )
-                else -> TradingPage()
+                3 -> TradingPage()
+                else -> B1Page()
             }
         }
     }
@@ -1471,8 +1477,13 @@ private fun StockPickCard(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 QuoteCell("收盘", pick.close.asPrice(), RiseRed, Modifier.weight(1f))
-                QuoteCell("分时均线止损", pick.stopLossPrice.asPrice(), FallGreen, Modifier.weight(1f))
-                QuoteCell("封单", "${pick.sealedAmountWan.roundToInt()}万", Ink, Modifier.weight(1f))
+                if (pick.limitShape == "b1") {
+                    QuoteCell("离场线", pick.stopLossPrice.asPrice(), FallGreen, Modifier.weight(1f))
+                    QuoteCell("拉升/回调量比", trimDoubleText(pick.volumeRatio), Ink, Modifier.weight(1f))
+                } else {
+                    QuoteCell("分时均线止损", pick.stopLossPrice.asPrice(), FallGreen, Modifier.weight(1f))
+                    QuoteCell("封单", "${pick.sealedAmountWan.roundToInt()}万", Ink, Modifier.weight(1f))
+                }
             }
             if (pick.limitShapeLabel.isNotBlank()) {
                 Text("涨停形态：${pick.limitShapeLabel}", color = Muted, fontSize = 12.sp)
@@ -1727,6 +1738,7 @@ private fun BacktestControls(
 ) {
     val requiresVolumeRatio = selectedStrategy == BacktestStrategy.OldCat
     val usesFixedUltraShortExit = selectedStrategy == BacktestStrategy.UltraShort
+    val usesFixedB1Rules = selectedStrategy == BacktestStrategy.B1
     Card(
         colors = CardDefaults.cardColors(containerColor = Panel),
         shape = RoundedCornerShape(8.dp)
@@ -1734,6 +1746,14 @@ private fun BacktestControls(
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("交易参数", color = Ink, fontWeight = FontWeight.Bold)
             Text("初始资金：100000 元", color = Muted, fontSize = 13.sp)
+            if (usesFixedB1Rules) {
+                Text(
+                    "B1 战法按固定规则回测：最多同时持有 4 只、每只约 1/4 仓位，7% / 20% 分批止盈，持满 7 个交易日清仓，上证在 25 日均线下方不买入。下面的参数对 B1 不生效。",
+                    color = ChiNextBlue,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+            }
             OutlinedTextField(
                 value = takeProfitText,
                 onValueChange = { raw -> onTakeProfit(raw.filter { it.isDigit() || it == '.' }.take(5)) },
@@ -1741,7 +1761,7 @@ private fun BacktestControls(
                 supportingText = {
                     if (usesFixedUltraShortExit) Text("超短战法固定按 10% 止盈。")
                 },
-                enabled = !usesFixedUltraShortExit,
+                enabled = !usesFixedUltraShortExit && !usesFixedB1Rules,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth()
@@ -1764,7 +1784,8 @@ private fun BacktestControls(
                 }
                 Switch(
                     checked = allowBelowMarketMa25,
-                    onCheckedChange = onAllowBelowMarketMa25
+                    onCheckedChange = onAllowBelowMarketMa25,
+                    enabled = !usesFixedB1Rules
                 )
             }
             Text(
@@ -1777,14 +1798,15 @@ private fun BacktestControls(
                 onValueChange = { onHoldingDays(it.roundToInt().coerceIn(1, 10)) },
                 valueRange = 1f..10f,
                 steps = 8,
-                enabled = !usesFixedUltraShortExit
+                enabled = !usesFixedUltraShortExit && !usesFixedB1Rules
             )
             Text("同时买入数量：$maxPositionsPerDay 只", color = Muted, fontSize = 13.sp)
             Slider(
                 value = maxPositionsPerDay.toFloat(),
                 onValueChange = { onMaxPositionsPerDay(it.roundToInt().coerceIn(1, 10)) },
                 valueRange = 1f..10f,
-                steps = 8
+                steps = 8,
+                enabled = !usesFixedB1Rules
             )
             Button(
                 onClick = onRun,
@@ -2470,6 +2492,281 @@ private fun ErrorState(message: String) {
 
 private fun profitColor(value: Double): Color {
     return if (value >= 0.0) RiseRed else FallGreen
+}
+
+@Composable
+private fun B1Page() {
+    var selectedDate by remember { mutableStateOf<String?>(null) }
+    var refreshRequest by remember { mutableIntStateOf(0) }
+    var plan by remember { mutableStateOf<B1Plan?>(null) }
+    var isLoading by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var showHistory by remember { mutableStateOf(false) }
+
+    LaunchedEffect(refreshRequest, selectedDate) {
+        isLoading = true
+        errorMessage = null
+        try {
+            plan = MarketApiClient.fetchB1Plan(selectedDate)
+            AppLogger.i("B1", "plan loaded date=${plan?.tradeDate} holdings=${plan?.holdings?.size} buys=${plan?.buys?.size}")
+        } catch (error: Exception) {
+            plan = null
+            errorMessage = error.message ?: "B1 操作加载失败"
+            AppLogger.e("B1", "plan failed", error)
+        } finally {
+            isLoading = false
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            AppHeader(
+                title = "B1 每日操作",
+                subtitle = "服务器模拟账户（10 万）严格按 B1 规则交易。每个交易日收盘后约 21:00 更新：下一交易日开盘买什么，持仓收盘到什么价位卖出或止盈。"
+            )
+        }
+        item {
+            CalendarDateSelector(
+                title = if (selectedDate == null) "操作日期（最新）" else "操作日期",
+                value = selectedDate ?: plan?.tradeDate ?: "最新",
+                onSelected = { selectedDate = it }
+            )
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        selectedDate = null
+                        refreshRequest += 1
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ActionButtonColors()
+                ) {
+                    Text(if (isLoading) "加载中" else "刷新最新")
+                }
+            }
+        }
+        if (isLoading) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = ActionBlue)
+                    Text("正在加载 B1 操作，首次生成约需 20 秒", color = Muted, fontSize = 12.sp)
+                }
+            }
+        }
+        errorMessage?.let { message ->
+            item { ErrorState("B1 操作加载失败：$message") }
+        }
+        plan?.let { current ->
+            item { B1MarketCard(current) }
+            item { B1AccountCards(current) }
+
+            item { Text("${current.tradeDate} 已执行（模拟账户）", color = Ink, fontWeight = FontWeight.Bold) }
+            if (current.executed.isEmpty()) {
+                item { EmptyState("当天没有买卖。") }
+            } else {
+                items(current.executed) { action -> B1ExecutedRow(action) }
+            }
+
+            item { Text("下一交易日开盘买入", color = Ink, fontWeight = FontWeight.Bold) }
+            item { Text(current.buyNote, color = Muted, fontSize = 12.sp, lineHeight = 17.sp) }
+            items(current.buys) { buy -> B1BuyCard(buy) }
+
+            item { Text("持仓与下一交易日卖出条件（按收盘价判断）", color = Ink, fontWeight = FontWeight.Bold) }
+            if (current.holdings.isEmpty()) {
+                item { EmptyState("当前空仓。") }
+            } else {
+                items(current.holdings) { holding -> B1HoldingCard(holding) }
+            }
+
+            item { EquityCurveChart(current.equityCurve) }
+
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("模拟账户历史交易（${current.history.size} 笔）", color = Ink, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showHistory = !showHistory }) {
+                        Text(if (showHistory) "收起" else "展开")
+                    }
+                }
+            }
+            if (showHistory) {
+                if (current.history.isEmpty()) {
+                    item { EmptyState("还没有交易。") }
+                } else {
+                    items(current.history) { trade -> B1HistoryRow(trade) }
+                }
+            }
+            item {
+                Text(
+                    "模拟账户 ${current.liveStart} 开始；生成时间 ${current.generatedAt.ifBlank { "--" }}。价格为前复权价，股数按收盘价估算，以实际开盘价为准。仅为策略输出，不构成投资建议。",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun B1MarketCard(plan: B1Plan) {
+    val market = plan.market
+    Card(
+        colors = CardDefaults.cardColors(containerColor = if (market.selecting) Color(0xFFFFF7ED) else Color(0xFFF0FDF4)),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                if (market.selecting) "大盘过滤：可以选股" else "大盘过滤：不选股，不买入",
+                color = if (market.selecting) RiseRed else FallGreen,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                "上证 ${market.indexClose.asPrice()} / ${market.maDays} 日均线 ${market.indexMa.asPrice()}",
+                color = Muted,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun B1AccountCards(plan: B1Plan) {
+    val account = plan.account
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MetricCard("总资产", account.equity.asPrice(), profitColor(account.equity - account.initialCapital), Modifier.weight(1f))
+            MetricCard("累计收益", account.totalReturnPercent.asPercent(), profitColor(account.totalReturnPercent), Modifier.weight(1f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MetricCard("现金", account.cash.asPrice(), Ink, Modifier.weight(1f))
+            MetricCard("持仓", "${account.holdingCount}/${account.maxPositions} 只", Ink, Modifier.weight(1f))
+            MetricCard("最大回撤", account.maxDrawdownPercent.asPercent(), FallGreen, Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun B1ExecutedRow(action: B1Executed) {
+    val isBuy = action.action == "buy"
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("${action.name} ${action.code}", color = Ink, fontWeight = FontWeight.Bold)
+                Text("${action.shares} 股 @ ${action.price.asPrice()}，${action.amount.asPrice()} 元", color = Muted, fontSize = 12.sp)
+                Text(action.reason, color = Muted, fontSize = 12.sp)
+            }
+            Text(if (isBuy) "买入" else "卖出", color = if (isBuy) RiseRed else FallGreen, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun B1BuyCard(buy: B1BuyPlan) {
+    ElevatedCard(
+        colors = CardDefaults.elevatedCardColors(containerColor = Panel),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("${buy.rank}. ${buy.name} ${buy.code}", color = Ink, fontWeight = FontWeight.Bold)
+                    Text("${buy.board.label} · J ${trimDoubleText(buy.j)} · 拉升 ${trimDoubleText(buy.risePercent)}% · 回调 ${trimDoubleText(buy.pullbackPercent)}%", color = Muted, fontSize = 12.sp)
+                }
+                Text(
+                    if (buy.isBackup) "候补" else "买入",
+                    color = if (buy.isBackup) Muted else RiseRed,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                QuoteCell("今日收盘", buy.close.asPrice(), Ink, Modifier.weight(1f))
+                QuoteCell("约买股数", if (buy.isBackup) "--" else "${buy.shares}", RiseRed, Modifier.weight(1f))
+                QuoteCell("约金额", if (buy.isBackup) "--" else buy.estimatedAmount.asPrice(), Ink, Modifier.weight(1f))
+            }
+            Text(
+                "开盘价买入；开盘价达到涨停价 ${buy.limitUpPrice.asPrice()} 则放弃。买入后离场看${buy.exitLineLabel}（按买入当天收盘相对白线决定）。量比 ${trimDoubleText(buy.volRatio)}",
+                color = Muted,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun B1HoldingCard(holding: B1Holding) {
+    ElevatedCard(
+        colors = CardDefaults.elevatedCardColors(containerColor = Panel),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("${holding.name} ${holding.code}", color = Ink, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${holding.buyDate} 买入 · 已持有 ${holding.holdDays} 个交易日" + if (holding.suspended) " · 今日停牌" else "",
+                        color = Muted,
+                        fontSize = 12.sp
+                    )
+                }
+                Text(
+                    if (holding.sellAllNextDay) "明日清仓" else "持有",
+                    color = if (holding.sellAllNextDay) FallGreen else RiseRed,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                QuoteCell("买入价", holding.buyPrice.asPrice(), Ink, Modifier.weight(1f))
+                QuoteCell("收盘", holding.close.asPrice(), profitColor(holding.gainPercent), Modifier.weight(1f))
+                QuoteCell("浮动", holding.gainPercent.asPercent(), profitColor(holding.gainPercent), Modifier.weight(1f))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                QuoteCell("持股", "${holding.shares}", Ink, Modifier.weight(1f))
+                QuoteCell("清仓价（${holding.exitLineLabel}）", holding.exitPrice?.asPrice() ?: "--", FallGreen, Modifier.weight(1f))
+                QuoteCell(
+                    "止盈价",
+                    holding.takeProfits.firstOrNull()?.price?.asPrice() ?: "--",
+                    RiseRed,
+                    Modifier.weight(1f)
+                )
+            }
+            HorizontalDivider(color = Color(0xFFE5E7EB))
+            holding.rules.forEach { rule ->
+                Text("• $rule", color = Ink, fontSize = 12.sp, lineHeight = 17.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun B1HistoryRow(trade: B1HistoryTrade) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("${trade.name} ${trade.code}", color = Ink, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(
+                    (if (trade.isOpen) "持仓中 " else "") + trade.returnPercent.asPercent(),
+                    color = profitColor(trade.profitAmount),
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Text("${trade.buyDate} 买入 ${trade.shares} 股 @ ${trade.buyPrice.asPrice()}，盈亏 ${trade.profitAmount.asPrice()}", color = Muted, fontSize = 12.sp)
+            trade.sells.forEach { sell ->
+                Text("${sell.date} ${sell.reason} 卖出 ${sell.shares} 股 @ ${sell.price.asPrice()}", color = Muted, fontSize = 12.sp)
+            }
+        }
+    }
 }
 
 @Preview(showBackground = true)
