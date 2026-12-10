@@ -132,10 +132,10 @@ def save_b1_plan(conn: sqlite3.Connection, trade_date: str, live_start: str, pay
     conn.execute(
         """
         INSERT INTO b1_plans (trade_date, live_start, payload_json, generated_at)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, datetime('now', 'localtime'))
         ON CONFLICT(trade_date, live_start) DO UPDATE SET
             payload_json=excluded.payload_json,
-            generated_at=CURRENT_TIMESTAMP
+            generated_at=excluded.generated_at
         """,
         (trade_date, live_start, json.dumps(payload, ensure_ascii=False)),
     )
