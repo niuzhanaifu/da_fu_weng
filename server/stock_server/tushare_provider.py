@@ -5,7 +5,7 @@ import logging
 import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterator
-from urllib import request
+from urllib import error, request
 
 from .config import settings
 from .schemas import DailyQuoteIn, MarketBoard, MinuteTrade
@@ -369,6 +369,7 @@ def fetch_minutes_for_limit_up(token: str, ts_code: str, ts_date: str) -> list[M
 RATE_LIMIT_MARKERS = ("频率超限", "每分钟最多访问")
 RATE_LIMIT_RETRIES = 5
 RATE_LIMIT_WAIT_SECONDS = 61.0
+NETWORK_RETRY_WAIT_SECONDS = 5.0
 
 
 def call_tushare(token: str, api_name: str, params: dict[str, Any], fields: str) -> list[dict[str, Any]]:
@@ -380,6 +381,12 @@ def call_tushare(token: str, api_name: str, params: dict[str, Any], fields: str)
                 raise
             logger.warning("tushare rate limited api=%s, retry in %ss", api_name, RATE_LIMIT_WAIT_SECONDS)
             time.sleep(RATE_LIMIT_WAIT_SECONDS)
+        except (error.URLError, TimeoutError, ConnectionError) as exc:
+            # 网关 5xx、超时、断连：短暂等待后重试；4xx 直接抛出。
+            if attempt >= RATE_LIMIT_RETRIES or (isinstance(exc, error.HTTPError) and exc.code < 500):
+                raise
+            logger.warning("tushare network error api=%s: %s, retry", api_name, exc)
+            time.sleep(NETWORK_RETRY_WAIT_SECONDS * (attempt + 1))
     raise TushareError(f"{api_name} failed after retries")
 
 

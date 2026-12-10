@@ -123,6 +123,25 @@ class TushareProviderTest(unittest.TestCase):
             self.assertEqual(call_tushare("t", "adj_factor", {}, "a"), [{"a": 1}])
         sleep.assert_called_once()
 
+    def test_call_tushare_retries_bad_gateway(self):
+        from urllib.error import HTTPError
+
+        from stock_server.tushare_provider import call_tushare
+
+        responses = [HTTPError("u", 502, "Bad Gateway", None, None), [{"a": 1}]]
+
+        def fake_once(*args):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with (
+            patch("stock_server.tushare_provider.call_tushare_once", side_effect=fake_once),
+            patch("stock_server.tushare_provider.time.sleep"),
+        ):
+            self.assertEqual(call_tushare("t", "daily", {}, "a"), [{"a": 1}])
+
     def test_call_tushare_does_not_retry_other_errors(self):
         from stock_server.tushare_provider import TushareError, call_tushare
 
