@@ -74,6 +74,7 @@ import com.example.myapplication.market.B1Executed
 import com.example.myapplication.market.B1HistoryTrade
 import com.example.myapplication.market.B1Holding
 import com.example.myapplication.market.B1Plan
+import com.example.myapplication.market.B1PlanStrategy
 import com.example.myapplication.market.BacktestHistoryEntry
 import com.example.myapplication.market.BacktestExperimentItem
 import com.example.myapplication.market.BacktestExperimentResult
@@ -2496,6 +2497,7 @@ private fun profitColor(value: Double): Color {
 
 @Composable
 private fun B1Page() {
+    var strategy by remember { mutableStateOf(B1PlanStrategy.B1) }
     var selectedDate by remember { mutableStateOf<String?>(null) }
     var refreshRequest by remember { mutableIntStateOf(0) }
     var plan by remember { mutableStateOf<B1Plan?>(null) }
@@ -2503,12 +2505,13 @@ private fun B1Page() {
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var showHistory by remember { mutableStateOf(false) }
 
-    LaunchedEffect(refreshRequest, selectedDate) {
+    LaunchedEffect(refreshRequest, selectedDate, strategy) {
         isLoading = true
         errorMessage = null
+        plan = null
         try {
-            plan = MarketApiClient.fetchB1Plan(selectedDate)
-            AppLogger.i("B1", "plan loaded date=${plan?.tradeDate} holdings=${plan?.holdings?.size} buys=${plan?.buys?.size}")
+            plan = MarketApiClient.fetchB1Plan(selectedDate, strategy.id)
+            AppLogger.i("B1", "plan loaded strategy=${strategy.id} date=${plan?.tradeDate} holdings=${plan?.holdings?.size} buys=${plan?.buys?.size}")
         } catch (error: Exception) {
             plan = null
             errorMessage = error.message ?: "B1 操作加载失败"
@@ -2526,8 +2529,29 @@ private fun B1Page() {
         item {
             AppHeader(
                 title = "B1 每日操作",
-                subtitle = "服务器模拟账户（10 万）严格按 B1 规则交易。每个交易日收盘后约 21:00 更新：下一交易日开盘买什么，持仓收盘到什么价位卖出或止盈。"
+                subtitle = "两个服务器模拟账户（各 10 万）并行：B1 是正式策略，B1_v1 只改缩量判断用来对比。每个交易日收盘后约 21:00 更新：下一交易日开盘买什么，持仓收盘到什么价位卖出或止盈。"
             )
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                B1PlanStrategy.values().forEach { option ->
+                    val selected = option == strategy
+                    Button(
+                        onClick = { strategy = option },
+                        modifier = Modifier.weight(1f),
+                        colors = if (selected) {
+                            ButtonDefaults.buttonColors(containerColor = ActionBlue, contentColor = Color.White)
+                        } else {
+                            ActionButtonColors()
+                        }
+                    ) {
+                        Text(option.label, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                    }
+                }
+            }
+        }
+        plan?.strategyDescription?.takeIf { it.isNotBlank() }?.let { description ->
+            item { Text(description, color = Muted, fontSize = 12.sp, lineHeight = 17.sp) }
         }
         item {
             CalendarDateSelector(

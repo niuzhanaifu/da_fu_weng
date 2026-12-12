@@ -48,6 +48,10 @@ class B1Params:
     n_min_pullback_pct: float = 5.0
     n_max_pullback_pct: float = 25.0
     n_rally_vol_ratio: float = 1.8
+    # 缩量判断："avg" = 拉升期均量 / 整段回调均量 >= n_rally_vol_ratio（B1 现行）；
+    # "max_day" = 拉升期最大单日量 / 信号日量 >= max_day_vol_ratio（B1_v1，信号日缩到拉升最大量的一半以下）。
+    vol_rule: str = "avg"
+    max_day_vol_ratio: float = 2.0
     n_signal_vol_ratio: float | None = None
     n_require_breakout_days: int = 0
     min_avg_amount_yi: float = 1.0
@@ -79,6 +83,31 @@ class B1Params:
 
 
 DEFAULT_PARAMS = B1Params()
+
+
+@dataclass(frozen=True)
+class B1Variant:
+    id: str
+    name: str
+    description: str
+    params: B1Params
+
+
+# 并行运行的模拟账户：B1 是正式策略，B1_v1 只改缩量判断，用来对比。
+VARIANTS: dict[str, B1Variant] = {
+    "b1": B1Variant(
+        "b1",
+        "B1（现行）",
+        "缩量：拉升期均量 ÷ 整段回调均量 ≥ 1.8",
+        DEFAULT_PARAMS,
+    ),
+    "b1_v1": B1Variant(
+        "b1_v1",
+        "B1_v1（对比）",
+        "缩量：拉升期最大单日量 ÷ 当日量 ≥ 2（当日缩到最大量一半以下），其余规则与 B1 相同",
+        B1Params(vol_rule="max_day"),
+    ),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +397,10 @@ def n_structure(series: Series, index: int, params: B1Params) -> tuple[float, fl
     if rally_avg <= 0 or pullback_avg <= 0:
         return None
     vol_ratio = rally_avg / pullback_avg
-    if vol_ratio < params.n_rally_vol_ratio:
+    if params.vol_rule == "max_day":
+        if volumes[index] <= 0 or max(rally_volumes) / volumes[index] < params.max_day_vol_ratio:
+            return None
+    elif vol_ratio < params.n_rally_vol_ratio:
         return None
     signal_vol_ratio = volumes[index] / rally_avg
     if params.n_signal_vol_ratio is not None and signal_vol_ratio > params.n_signal_vol_ratio:

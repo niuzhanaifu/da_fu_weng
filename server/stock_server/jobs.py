@@ -13,7 +13,7 @@ from .db import connect, init_db
 from .repository import clear_selection_results, count_quotes, upsert_daily_quotes
 from .sample_data import sample_quotes
 from .schemas import DailyQuoteIn, MarketBoard, MinuteTrade
-from .service import FULL_DAILY_QUOTE_MIN_COUNT, DEFAULT_INDICATORS, get_b1_plan, run_daily_selection, sync_tushare_quotes
+from .service import B1_PLAN_STRATEGIES, FULL_DAILY_QUOTE_MIN_COUNT, DEFAULT_INDICATORS, get_b1_plan, run_daily_selection, sync_tushare_quotes
 from .tushare_provider import fetch_daily_quotes, open_trade_dates, to_tushare_date
 
 
@@ -31,6 +31,7 @@ def main() -> None:
 
     b1_parser = subparsers.add_parser("b1-plan")
     b1_parser.add_argument("--date", dest="trade_date", default=None)
+    b1_parser.add_argument("--strategy", choices=B1_PLAN_STRATEGIES, default=None, help="默认生成全部（b1、b1_v1）")
 
     daily_sync_parser = subparsers.add_parser("daily-sync")
     daily_sync_parser.add_argument("--date", dest="trade_date", default=None)
@@ -86,11 +87,20 @@ def main() -> None:
             if not ok:
                 raise SystemExit(1)
         elif args.command == "b1-plan":
-            plan = get_b1_plan(conn, args.trade_date, refresh=True)
-            print(
-                f"b1 plan {plan['trade_date']} equity={plan['account']['equity']} "
-                f"holdings={len(plan['holdings'])} buys={sum(1 for item in plan['buys'] if item['role'] == 'buy')}"
-            )
+            failed = False
+            for strategy in [args.strategy] if args.strategy else B1_PLAN_STRATEGIES:
+                try:
+                    plan = get_b1_plan(conn, args.trade_date, refresh=True, strategy=strategy)
+                except Exception as exc:
+                    print(f"{strategy} plan failed: {exc}")
+                    failed = True
+                    continue
+                print(
+                    f"{strategy} plan {plan['trade_date']} equity={plan['account']['equity']} "
+                    f"holdings={len(plan['holdings'])} buys={sum(1 for item in plan['buys'] if item['role'] == 'buy')}"
+                )
+            if failed:
+                raise SystemExit(1)
         elif args.command == "import-tushare":
             quotes = fetch_daily_quotes(args.trade_date)
             count = upsert_daily_quotes(conn, quotes)
@@ -139,15 +149,16 @@ def daily_sync(conn, trade_date: str, retry_until: str, retry_interval_minutes: 
         log("每日选股完成")
     except Exception as exc:  # 选股失败不影响 B1 计划
         log(f"每日选股失败：{exc}")
-    try:
-        plan = get_b1_plan(conn, trade_date, refresh=True)
-    except Exception as exc:  # APP 打开 B1 页时还会再现算一次
-        log(f"B1 计划生成失败：{exc}")
-        return True
-    log(
-        f"B1 计划已生成 {plan['trade_date']} 总资产={plan['account']['equity']} "
-        f"持仓={len(plan['holdings'])} 买入={sum(1 for item in plan['buys'] if item['role'] == 'buy')}"
-    )
+    for strategy in B1_PLAN_STRATEGIES:
+        try:
+            plan = get_b1_plan(conn, trade_date, refresh=True, strategy=strategy)
+        except Exception as exc:  # APP 打开 B1 页时还会再现算一次
+            log(f"{strategy} 计划生成失败：{exc}")
+            continue
+        log(
+            f"{strategy} 计划已生成 {plan['trade_date']} 总资产={plan['account']['equity']} "
+            f"持仓={len(plan['holdings'])} 买入={sum(1 for item in plan['buys'] if item['role'] == 'buy')}"
+        )
     return True
 
 

@@ -14,7 +14,9 @@ class Settings:
     tushare_fetch_minutes: bool = os.getenv("TUSHARE_FETCH_MINUTES", "0") == "1"
     tushare_timeout_seconds: int = int(os.getenv("TUSHARE_TIMEOUT_SECONDS", "30"))
     # B1 模拟账户从这一天开始按策略规则交易（这天收盘后第一次选股，下一交易日开盘第一次买入）。
-    b1_live_start: str = os.getenv("B1_LIVE_START", "2026-12-10")
+    b1_live_start: str = os.getenv("B1_LIVE_START", "2026-12-11")
+    # B1_v1（对比版，只改缩量判断）的模拟账户起点。
+    b1_v1_live_start: str = os.getenv("B1_V1_LIVE_START", "2026-12-11")
 
 
 settings = Settings()

@@ -77,7 +77,32 @@ class SyncRetryTest(unittest.TestCase):
             self.assertTrue(daily_sync("conn", "2026-12-10", "23:00", 15))
         sync.assert_called_once()
         selection.assert_called_once()
-        plan.assert_called_once_with("conn", "2026-12-10", refresh=True)
+        self.assertEqual(
+            [c.kwargs["strategy"] for c in plan.call_args_list],
+            ["b1", "b1_v1"],
+        )
+        for c in plan.call_args_list:
+            self.assertEqual(c.args, ("conn", "2026-12-10"))
+            self.assertTrue(c.kwargs["refresh"])
+
+    def test_one_plan_failure_does_not_block_the_other(self):
+        def fake_plan(conn, trade_date, refresh, strategy):
+            if strategy == "b1":
+                raise ValueError("boom")
+            return {"trade_date": trade_date, "account": {"equity": 1}, "holdings": [], "buys": []}
+
+        with (
+            patch("stock_server.jobs.settings") as settings,
+            patch("stock_server.jobs.open_trade_dates", return_value=["20261210"]),
+            patch("stock_server.jobs.sync_tushare_quotes"),
+            patch("stock_server.jobs.count_quotes", return_value=5000),
+            patch("stock_server.jobs.run_daily_selection"),
+            patch("stock_server.jobs.get_b1_plan", side_effect=fake_plan) as plan,
+            patch("stock_server.jobs.log"),
+        ):
+            settings.tushare_token = "token"
+            self.assertTrue(daily_sync("conn", "2026-12-10", "23:00", 15))
+        self.assertEqual(plan.call_count, 2)
 
 
 if __name__ == "__main__":

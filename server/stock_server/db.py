@@ -122,6 +122,15 @@ def init_db() -> None:
                 PRIMARY KEY (trade_date, live_start)
             );
 
+            CREATE TABLE IF NOT EXISTS strategy_plans (
+                strategy TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                live_start TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                generated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (strategy, trade_date, live_start)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_daily_quotes_date ON daily_quotes(trade_date);
             CREATE INDEX IF NOT EXISTS idx_daily_quotes_code_date ON daily_quotes(code, trade_date);
             CREATE INDEX IF NOT EXISTS idx_minute_trades_quote ON minute_trades(trade_date, code);

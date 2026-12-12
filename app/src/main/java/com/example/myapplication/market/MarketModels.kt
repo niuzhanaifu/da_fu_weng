@@ -403,10 +403,19 @@ private fun List<MinuteTrade>.vwapOrAverage(): Double {
 }
 
 
+/** 服务器上并行运行的 B1 系列模拟账户。 */
+enum class B1PlanStrategy(val id: String, val label: String) {
+    B1("b1", "B1（现行）"),
+    B1V1("b1_v1", "B1_v1（对比）")
+}
+
 data class B1Plan(
     val tradeDate: String,
     val liveStart: String,
     val generatedAt: String,
+    val strategy: String,
+    val strategyName: String,
+    val strategyDescription: String,
     val market: B1Market,
     val account: B1Account,
     val executed: List<B1Executed>,

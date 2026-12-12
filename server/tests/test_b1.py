@@ -68,6 +68,29 @@ class B1SignalTest(unittest.TestCase):
         series = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)["600001"]
         self.assertIsNone(b1.b1_signal_at(series, len(closes) - 1, lenient_params()))
 
+    def test_v1_max_day_volume_rule(self):
+        """回调段均量不够小（B1 不选），但信号日缩到拉升最大量一半以下（B1_v1 选）。"""
+        closes, volumes = setup_closes()
+        volumes[-5:] = [300000.0, 280000.0, 250000.0, 200000.0, 120000.0]
+        dates = trading_dates("2024-01-01", len(closes))
+        series = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)["600001"]
+        index = len(closes) - 1
+        self.assertIsNone(b1.b1_signal_at(series, index, lenient_params(n_rally_vol_ratio=1.8)))
+        signal = b1.b1_signal_at(series, index, lenient_params(n_rally_vol_ratio=1.8, vol_rule="max_day"))
+        self.assertIsNotNone(signal)
+        self.assertLess(signal.vol_ratio, 1.8)  # 排序仍用拉升/回调均量比，这里达不到 B1 的门槛
+
+        volumes[-1] = 200000.0  # 当日量只缩到最大量的 2/3
+        series = b1.build_series(bars_from_closes("600001", dates, closes, volumes), adjust_gaps=False)["600001"]
+        self.assertIsNone(b1.b1_signal_at(series, index, lenient_params(vol_rule="max_day")))
+
+    def test_variants_differ_only_in_volume_rule(self):
+        base = b1.VARIANTS["b1"].params
+        v1 = b1.VARIANTS["b1_v1"].params
+        self.assertEqual(base, b1.DEFAULT_PARAMS)
+        self.assertEqual(replace(v1, vol_rule="avg"), base)
+        self.assertEqual(v1.max_day_vol_ratio, 2.0)
+
     def test_no_signal_for_st_stock(self):
         closes, volumes = setup_closes()
         dates = trading_dates("2024-01-01", len(closes))

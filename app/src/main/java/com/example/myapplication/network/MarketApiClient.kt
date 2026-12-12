@@ -135,8 +135,9 @@ object MarketApiClient {
         postJson("/api/v1/trades/$tradeId/sell", payload).toTradePosition()
     }
 
-    suspend fun fetchB1Plan(tradeDate: String?): B1Plan = withContext(Dispatchers.IO) {
-        val query = if (tradeDate.isNullOrBlank()) "" else "?trade_date=" + URLEncoder.encode(tradeDate, "UTF-8")
+    suspend fun fetchB1Plan(tradeDate: String?, strategy: String = "b1"): B1Plan = withContext(Dispatchers.IO) {
+        val query = "?strategy=" + URLEncoder.encode(strategy, "UTF-8") +
+            if (tradeDate.isNullOrBlank()) "" else "&trade_date=" + URLEncoder.encode(tradeDate, "UTF-8")
         // 当天计划未缓存时服务端需要现算，约 10~20 秒
         getJson("/api/v1/b1/plan$query", readTimeoutMs = 90_000).toB1Plan()
     }
@@ -148,6 +149,9 @@ object MarketApiClient {
             tradeDate = getString("trade_date"),
             liveStart = optString("live_start"),
             generatedAt = optString("generated_at"),
+            strategy = optString("strategy", "b1"),
+            strategyName = optString("strategy_name", "B1"),
+            strategyDescription = optString("strategy_description"),
             market = B1Market(
                 indexClose = market.optDouble("index_close", 0.0),
                 indexMa = market.optDouble("index_ma", 0.0),

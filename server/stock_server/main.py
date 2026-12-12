@@ -88,10 +88,11 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/b1/plan")
     def b1_plan(
         trade_date: str | None = Query(None),
+        strategy: str = Query("b1"),
         conn=Depends(get_db),
     ) -> dict:
         try:
-            return get_b1_plan(conn, trade_date)
+            return get_b1_plan(conn, trade_date, strategy=strategy)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

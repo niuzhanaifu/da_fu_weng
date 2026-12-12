@@ -511,21 +511,32 @@ def sync_tushare_quotes(
     return count
 
 
-def get_b1_plan(conn: sqlite3.Connection, trade_date: str | None = None, refresh: bool = False) -> dict:
-    """B1 模拟账户在 trade_date（默认最新交易日）收盘后的操作计划；结果按交易日缓存。"""
-    live_start = settings.b1_live_start
+B1_PLAN_STRATEGIES = tuple(b1.VARIANTS)
+
+
+def b1_live_start(strategy: str) -> str:
+    return settings.b1_v1_live_start if strategy == "b1_v1" else settings.b1_live_start
+
+
+def get_b1_plan(conn: sqlite3.Connection, trade_date: str | None = None, refresh: bool = False, strategy: str = "b1") -> dict:
+    """B1 系列模拟账户在 trade_date（默认最新交易日）收盘后的操作计划；结果按策略和交易日缓存。"""
+    variant = b1.VARIANTS.get(strategy)
+    if variant is None:
+        raise ValueError(f"未知策略 {strategy}，可选：{', '.join(b1.VARIANTS)}")
+    live_start = b1_live_start(strategy)
     selected = repository.latest_quote_date_on_or_before(conn, trade_date) if trade_date else repository.latest_quote_date(conn)
     if selected is None:
         raise ValueError("没有行情数据")
     if selected < live_start:
-        raise ValueError(f"B1 模拟账户从 {live_start} 收盘后开始；最新行情是 {selected}，同步 {live_start} 的行情后（当晚约 21:00）生成第一份操作")
+        raise ValueError(f"{variant.name} 模拟账户从 {live_start} 收盘后开始；最新行情是 {selected}，同步 {live_start} 的行情后（当晚约 21:00）生成第一份操作")
     if not refresh:
-        cached = repository.load_b1_plan(conn, selected, live_start)
+        cached = repository.load_b1_plan(conn, strategy, selected, live_start)
         if cached is not None:
             return cached
-    plan = b1.build_daily_plan(conn, live_start, selected)
-    repository.save_b1_plan(conn, plan["trade_date"], live_start, plan)
-    return repository.load_b1_plan(conn, plan["trade_date"], live_start) or plan
+    plan = b1.build_daily_plan(conn, live_start, selected, variant.params)
+    plan.update(strategy=variant.id, strategy_name=variant.name, strategy_description=variant.description)
+    repository.save_b1_plan(conn, strategy, plan["trade_date"], live_start, plan)
+    return repository.load_b1_plan(conn, strategy, plan["trade_date"], live_start) or plan
 
 
 def ensure_quotes_for_date(conn: sqlite3.Connection, trade_date: str) -> None:

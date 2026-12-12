@@ -128,24 +128,24 @@ def rebase_qfq_prices(conn: sqlite3.Connection) -> int:
     return cursor.rowcount
 
 
-def save_b1_plan(conn: sqlite3.Connection, trade_date: str, live_start: str, payload: dict) -> None:
+def save_b1_plan(conn: sqlite3.Connection, strategy: str, trade_date: str, live_start: str, payload: dict) -> None:
     conn.execute(
         """
-        INSERT INTO b1_plans (trade_date, live_start, payload_json, generated_at)
-        VALUES (?, ?, ?, datetime('now', 'localtime'))
-        ON CONFLICT(trade_date, live_start) DO UPDATE SET
+        INSERT INTO strategy_plans (strategy, trade_date, live_start, payload_json, generated_at)
+        VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+        ON CONFLICT(strategy, trade_date, live_start) DO UPDATE SET
             payload_json=excluded.payload_json,
             generated_at=excluded.generated_at
         """,
-        (trade_date, live_start, json.dumps(payload, ensure_ascii=False)),
+        (strategy, trade_date, live_start, json.dumps(payload, ensure_ascii=False)),
     )
     conn.commit()
 
 
-def load_b1_plan(conn: sqlite3.Connection, trade_date: str, live_start: str) -> dict | None:
+def load_b1_plan(conn: sqlite3.Connection, strategy: str, trade_date: str, live_start: str) -> dict | None:
     row = conn.execute(
-        "SELECT payload_json, generated_at FROM b1_plans WHERE trade_date = ? AND live_start = ?",
-        (trade_date, live_start),
+        "SELECT payload_json, generated_at FROM strategy_plans WHERE strategy = ? AND trade_date = ? AND live_start = ?",
+        (strategy, trade_date, live_start),
     ).fetchone()
     if row is None:
         return None
