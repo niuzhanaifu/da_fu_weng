@@ -2677,6 +2677,7 @@ private fun B1AccountCards(plan: B1Plan) {
 @Composable
 private fun B1ExecutedRow(action: B1Executed) {
     val isBuy = action.action == "buy"
+    val isSkip = action.action == "skip"
     Card(
         colors = CardDefaults.cardColors(containerColor = Panel),
         shape = RoundedCornerShape(8.dp)
@@ -2684,10 +2685,24 @@ private fun B1ExecutedRow(action: B1Executed) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text("${action.name} ${action.code}", color = Ink, fontWeight = FontWeight.Bold)
-                Text("${action.shares} 股 @ ${action.price.asPrice()}，${action.amount.asPrice()} 元", color = Muted, fontSize = 12.sp)
+                if (!isSkip) {
+                    Text("${action.shares} 股 @ ${action.price.asPrice()}，${action.amount.asPrice()} 元", color = Muted, fontSize = 12.sp)
+                }
                 Text(action.reason, color = Muted, fontSize = 12.sp)
             }
-            Text(if (isBuy) "买入" else "卖出", color = if (isBuy) RiseRed else FallGreen, fontWeight = FontWeight.Bold)
+            Text(
+                when {
+                    isSkip -> "未买入"
+                    isBuy -> "买入"
+                    else -> "卖出"
+                },
+                color = when {
+                    isSkip -> Muted
+                    isBuy -> RiseRed
+                    else -> FallGreen
+                },
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

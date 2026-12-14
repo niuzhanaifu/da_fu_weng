@@ -25,7 +25,7 @@ from array import array
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Iterable, Sequence
+from typing import Collection, Iterable, Sequence
 
 YELLOW_WINDOWS = (14, 28, 57, 114)
 LOT_SIZE = 100
@@ -492,6 +492,8 @@ class B1Result:
     equity_curve: list[tuple[str, float]]
     signal_count: int
     invested_by_date: dict[str, float] = field(default_factory=dict)
+    # 按人工要求跳过的买入：(买入日, 信号)
+    skipped: list[tuple[str, "Signal"]] = field(default_factory=list)
 
     @property
     def total_return_pct(self) -> float:
@@ -567,7 +569,10 @@ def run_portfolio(
     start_date: str,
     end_date: str,
     params: B1Params,
+    skip_buys: Collection[tuple[str, str]] = (),
 ) -> B1Result:
+    """skip_buys：(买入日, 代码)，模拟账户当天不买这只（视同人工放弃），空出的仓位不由候补顺延。"""
+    skipped: list[tuple[str, Signal]] = []
     calendar = sorted({d for series in series_by_code.values() for d in series.dates if start_date <= d <= end_date})
     cash = params.initial_capital
     holdings: list[Position] = []
@@ -604,6 +609,10 @@ def run_portfolio(
                     if open_price >= limit_price(prev_close, series.board, up=True) - 0.005:
                         continue
                     if params.max_open_gap_pct is not None and open_price > prev_close * (1.0 + params.max_open_gap_pct / 100.0):
+                        continue
+                    if (trade_date, signal.code) in skip_buys:
+                        skipped.append((trade_date, signal))
+                        slots -= 1
                         continue
                     open_price *= 1.0 + params.slippage_pct / 100.0
                     target = min(last_equity / params.max_positions, cash)
@@ -661,6 +670,7 @@ def run_portfolio(
         equity_curve=equity_curve,
         signal_count=signal_count,
         invested_by_date=invested_by_date,
+        skipped=skipped,
     )
     return result
 
@@ -880,12 +890,13 @@ def build_daily_plan(
     live_start: str,
     trade_date: str,
     params: B1Params = DEFAULT_PARAMS,
+    skip_buys: Collection[tuple[str, str]] = (),
 ) -> dict:
     """从 live_start 起按策略规则回放模拟账户，给出 trade_date 收盘后的账户状态、当天已执行的操作和下一交易日的计划。"""
     series_by_code = load_series(conn, live_start, trade_date)
     market_flags = load_market_ma_flags(conn, live_start, trade_date, params.market_ma_days)
     signals = find_signals(series_by_code, live_start, trade_date, params, market_flags if params.market_ma_filter else None)
-    result = run_portfolio(series_by_code, signals, live_start, trade_date, params)
+    result = run_portfolio(series_by_code, signals, live_start, trade_date, params, skip_buys)
     if not result.equity_curve:
         raise ValueError(f"{live_start} 至 {trade_date} 没有行情数据")
     plan_date = result.equity_curve[-1][0]
@@ -922,6 +933,19 @@ def build_daily_plan(
                         "reason": fill.reason,
                     }
                 )
+    for skip_date, signal in result.skipped:
+        if skip_date == plan_date:
+            executed.append(
+                {
+                    "action": "skip",
+                    "code": signal.code,
+                    "name": signal.name,
+                    "price": 0.0,
+                    "shares": 0,
+                    "amount": 0.0,
+                    "reason": f"{signal.trade_date} 选出，按你的要求模拟账户不买入，这个仓位当天空着",
+                }
+            )
 
     # ---- 持仓：下一交易日的卖出条件 ----
     holding_plans: list[dict] = []

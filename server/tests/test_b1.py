@@ -216,6 +216,30 @@ class B1PortfolioTest(unittest.TestCase):
             self.assertLessEqual(position.buy_price * position.shares_initial, 100000.0 / params.max_positions)
             self.assertGreater(position.cost, position.buy_price * position.shares_initial)
 
+    def test_skip_buy_leaves_slot_empty(self):
+        closes, volumes = setup_closes()
+        signal_index = len(closes) - 1
+        base = closes[-1]
+        closes = closes + [base] * 3
+        volumes = volumes + [100000.0] * 3
+        dates = trading_dates("2024-01-01", len(closes))
+        rows = []
+        for number in range(6):
+            rows.extend(bars_from_closes(f"60000{number}", dates, closes, volumes))
+        series_by_code = b1.build_series(rows, adjust_gaps=False)
+        params = lenient_params()
+        signals = [b1.b1_signal_at(series, signal_index, params) for series in series_by_code.values()]
+        ranked = b1.rank_signals(signals, params.rank_by)
+        skip_code = ranked[0].code
+        buy_date = dates[signal_index + 1]
+        result = b1.run_portfolio(
+            series_by_code, {dates[signal_index]: signals}, dates[signal_index], dates[-1], params, {(buy_date, skip_code)}
+        )
+        bought = [position.series.code for position in result.positions]
+        self.assertNotIn(skip_code, bought)
+        self.assertEqual(len(bought), params.max_positions - 1)  # 空出的仓位不由候补顺延
+        self.assertEqual([(d, s.code) for d, s in result.skipped], [(buy_date, skip_code)])
+
 
 if __name__ == "__main__":
     unittest.main()

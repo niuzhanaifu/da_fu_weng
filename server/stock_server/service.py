@@ -518,6 +518,19 @@ def b1_live_start(strategy: str) -> str:
     return settings.b1_v1_live_start if strategy == "b1_v1" else settings.b1_live_start
 
 
+def b1_skip_buys() -> frozenset[tuple[str, str]]:
+    items = set()
+    for item in settings.b1_skip_buys.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        buy_date, _, code = item.partition(":")
+        if not buy_date or not code:
+            raise ValueError(f"B1_SKIP_BUYS 格式应为 买入日:代码，收到 {item}")
+        items.add((buy_date.strip(), code.strip()))
+    return frozenset(items)
+
+
 def get_b1_plan(conn: sqlite3.Connection, trade_date: str | None = None, refresh: bool = False, strategy: str = "b1") -> dict:
     """B1 系列模拟账户在 trade_date（默认最新交易日）收盘后的操作计划；结果按策略和交易日缓存。"""
     variant = b1.VARIANTS.get(strategy)
@@ -533,7 +546,7 @@ def get_b1_plan(conn: sqlite3.Connection, trade_date: str | None = None, refresh
         cached = repository.load_b1_plan(conn, strategy, selected, live_start)
         if cached is not None:
             return cached
-    plan = b1.build_daily_plan(conn, live_start, selected, variant.params)
+    plan = b1.build_daily_plan(conn, live_start, selected, variant.params, b1_skip_buys())
     plan.update(strategy=variant.id, strategy_name=variant.name, strategy_description=variant.description)
     repository.save_b1_plan(conn, strategy, plan["trade_date"], live_start, plan)
     return repository.load_b1_plan(conn, strategy, plan["trade_date"], live_start) or plan
